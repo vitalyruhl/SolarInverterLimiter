@@ -9,6 +9,7 @@ With `Limiter Enabled` on, the modes operate as follows:
 | Mode | Behavior |
 | --- | --- |
 | `automatic` | Economic controller, PID, forecasts and output correction. A qualified local plan continues through covered slots during a telemetry gap. Separate battery grace and PV fallback strategies require commissioned installation limits. |
+| `auto2` | Local 36-hour battery dispatch with an adjustable target, minimum advantage and zero-cost PV overflow. Uses the same automatic execution limits, retained-plan path and transport checks. |
 | `household_follow` | `clamp(measured inverter AC + signed grid power + correction, 0, MAX)`, with correction applied once before clamping. Explicit selection permits missing BMS feedback and reports `manual_bms_unverified`. |
 | `charge_priority` | Holds output below the configured charge threshold (default 80% since 5.8.1, previously 95%). Between the threshold and 100%, the default inverter share is 10% (previously 0%). At 100%, household following latches until SOC drops below the threshold. |
 | `pv_follow` | Uses only fresh measured PV: `min(charger DC W * 0.90, clamp(measured household W + correction, 0, MAX))`. Excess PV remains available for battery charging; night-time zero PV produces zero output. |
@@ -47,7 +48,7 @@ power to observe the inverter response.
 ## Limiter disabled
 
 When `Limiter Enabled` is off, SIL requests the configured MAX on every
-scheduled RS485 control tick in all four modes. Household PID, output
+scheduled RS485 control tick in all five modes. Household PID, output
 correction, prices, forecasts and missing MQTT measurements do not limit this
 request. This setting explicitly permits grid export; it does not establish
 physical battery isolation.
@@ -134,16 +135,20 @@ CM exposes `opMode`, `opChargeSoc` and `opPvShare` in the Limiter settings. The
 mode text must be exactly one of the enum values above. UI requests and MQTT
 requests enter the same loop-owned change path. The displayed settings remain
 confirmed values while a request is pending. Changing mode or its parameters
-resets controller dynamics without changing `resOff` or `resOn`. A mode-only
-change keeps the existing economic plan; changes to the economic threshold or
-share request an updated plan through the planning context.
+resets controller dynamics without changing `resOff` or `resOn`. Entering
+or leaving Auto2 replaces the planning generation. Other mode-only changes
+keep the classic economic plan. Changes to the economic threshold or share
+request an updated plan through the planning context.
 
 The three values are stored atomically in a separate `SILModes` NVS namespace,
 under the seven-character `profile` key, as a 16-byte versioned/checksummed record.
 No existing CM key is migrated or rewritten. A missing, truncated, corrupt or
 unsupported record selects the automatic defaults without a flash write.
 Legacy enum values remain `automatic=0`, `household_follow=1`, and
-`charge_priority=2`; `pv_follow=3` is appended without a profile-format change.
+`charge_priority=2`. The two additional values are `pv_follow=3` and `auto2=4`.
+The profile format is unchanged. Before reverting to older firmware, select
+`automatic` and verify the confirmed state. Firmware through 5.12 does not
+recognize the Auto2 value.
 Firmware 5.5.0 rejects the new enum as unsupported and starts with automatic
 defaults (`profile_invalid`), leaving the record untouched. Select a supported
 mode before downgrading when the existing charge parameters must stay active.

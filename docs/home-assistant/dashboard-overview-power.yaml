@@ -332,6 +332,13 @@ cards:
           text: PV (W)
         tickAmount: 4
     apex_config:
+      responsive:
+      - breakpoint: 768
+        options:
+          yaxis:
+          - show: true
+          - show: false
+          - show: false
       chart:
         height: 420
         animations:

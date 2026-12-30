@@ -4,6 +4,10 @@
 #include "PriceAssessment.h"
 #include "RelativeTiers.h"
 #include "ApplicationProfile.h"
+#if SIL_RELATIVE_TIME_POLICY
+#include "Auto2Dispatch.h"
+#include "Auto2Inputs.h"
+#endif
 #include "DischargeBudget.h"
 #include "JsonArena.h"
 #include "PvForecast.h"
@@ -278,13 +282,15 @@ private:
             const bool priorityChanged = (soc < cfg.chargePriorityThreshold) != (socAtBuild_ < cfg.chargePriorityThreshold);
             const bool reserveChanged = (soc <= cfg.reserveOffSocPercent) != (socAtBuild_ <= cfg.reserveOffSocPercent) ||
                 (soc >= cfg.reserveOnSocPercent) != (socAtBuild_ >= cfg.reserveOnSocPercent);
-            const bool rebuildDue = forceRebuild_ || !previousTickQualified || !economicBudget_.valid ||
+            const bool rebuildDue = (auto2_ && auto2Inputs_.changed()) || forceRebuild_ || !previousTickQualified || !economicBudget_.valid ||
                 projectionStart_ != activeStart_ + first * 900UL || !relativeKey_.same(key) ||
                 relativeFullWh_ != fullWh || relativeChargePossible_ != chargePossible ||
                 relativePv_ != pv || utc < projectionUtc_ || ageMs_ >= uint64_t(timing_.planRecalcIntervalS) * 1000 ||
                 relativeContext_ != appliedContext_ || (soc >= 100 && socAtBuild_ < 100) ||
                 priorityChanged || reserveChanged || softRebuild;
-            FuturePlan result = relativeProject(first, utc, cfg, currentPrice, maximumW, pv, qualifiedMaxChargeW,
+            FuturePlan result = auto2_ ? projectAuto2(first, utc, cfg, currentPrice, maximumW, pv, qualifiedMaxChargeW,
+                currentChargerW, fullWh, out, rebuildDue) :
+                relativeProject(first, utc, cfg, currentPrice, maximumW, pv, qualifiedMaxChargeW,
                 currentChargerW, fullWh, out, rebuildDue);
             if (result.valid && rebuildDue) {
                 relativeKey_ = key;
@@ -379,6 +385,24 @@ public:
 #endif
     }
 #if SIL_RELATIVE_TIME_POLICY
+    const Auto2Inputs& auto2Inputs() const { return auto2Inputs_; }
+    bool auto2Active() const { return auto2_; }
+    bool receiveAuto2(const uint8_t* bytes, unsigned length, uint32_t utc) {
+        return auto2Inputs_.receive(arena_, bytes, length, utc);
+    }
+    bool selectAuto2(bool enabled, float demand, int correction, bool reserve) {
+        auto2Load_ = std::isfinite(demand) && demand >= 0 ? demand : -1;
+        auto2Offset_ = float(correction);
+        auto2Reserve_ = reserve;
+        if (auto2_ == enabled) return false;
+        // A held allocation from the other algorithm is not an Auto2 decision.
+        auto2_ = enabled;
+        economicBudget_.reset(0, 0, 0);
+        economicQualified_ = economicValid_ = relativeActive_ = false;
+        projectionCount_ = 0;
+        relativeCheapFull_ = relativeWasCheap_ = false;
+        return true;
+    }
     bool economicAvailable() const { return economicBudget_.valid; }
     bool economicRetained() const { return economicAvailable() && degraded_; }
     bool economicStale() const { return economicAvailable() && economicAgeS() >= timing_.planStaleAfterS; }
@@ -634,6 +658,76 @@ private:
         relativeActive_ = true;
         return out;
     }
+    // The slot arrays and generation belong to the same publication path as Auto.
+    // Re-evaluate the live power limits between full 36-hour optimizations.
+    FuturePlan projectAuto2(unsigned first, uint32_t utc, const PreparedSettings& cfg,
+                            float currentPrice, int maximumW, const PvForecast* pv,
+                            float chargeW, float measuredW, float fullWh, FuturePlan out, bool build) {
+        const float maximum = float(std::max(0, maximumW));
+        const float cap = std::isfinite(chargeW) ? std::clamp(chargeW, 0.0f, 12000.0f) : 0;
+        const float solar = std::isfinite(measuredW) ? std::clamp(measuredW, 0.0f, 12000.0f) : 0;
+        const float hours = float(900 - utc % 900) / 3600;
+        liveTierIndex_ = 0;
+        if (build) {
+            projectionStart_ = activeStart_ + first * 900UL;
+            projectionUtc_ = utc;
+            economicBudget_.reset(utc, activeRevision_, pv ? pv->revision() : 0);
+            economicBudget_.start = projectionStart_;
+            economicBudget_.count = kPlanSlots;
+            out.pvQualified = pv && pv->valid(utc) && cap > 0;
+            for (unsigned i = 0; i < kPlanSlots; ++i) {
+                const uint32_t slot = projectionStart_ + i * 900UL;
+                float forecast = 0;
+                const bool known = pv && pv->valid(slot + 899) && pv->wattsAt(slot, forecast);
+                storageKnown_[i] = !i || known;
+                solarW_[i] = !i ? solar : known ? std::clamp(forecast, 0.0f, 12000.0f) : 0;
+                if (known) out.offeredPvWh += forecast * (i ? .25f : hours);
+                relative_.set(i, i ? auto2Inputs_.tariff(active_[first+i], origins_[first+i], utc, slot) : currentPrice);
+            }
+            projectionFirstSolarW_ = solar;
+            if (!relative_.classify(cfg)) { out.reason = "auto2_price"; return out; }
+            const Auto2Config config{out.availableWh, fullWh,
+                std::max(float(auto2Inputs_.target()), cfg.reserveOffSocPercent),
+                float(auto2Inputs_.margin()) * .01f, maximum, 0.0f,
+                cfg.reserveOffSocPercent, cfg.reserveOnSocPercent, cap, auto2Reserve_};
+            const auto read = [&](unsigned i) {
+                const float demand = !i && auto2Load_ >= 0 ? auto2Load_ : auto2Inputs_.load(projectionStart_ + i * 900UL);
+                return Auto2Input{float(relative_.assessed(i)), storageKnown_[i] ? solarW_[i] : -1.0f,
+                    std::max(0.0f, demand + auto2Offset_), i ? .25f : hours};
+            };
+            const auto write = [&](unsigned i, const Auto2Output& row) {
+                projectedChargeW_[i] = row.chargeW;
+                economicBudget_.watts[i] = int(row.dischargeW + .0001f);
+                out.usablePvWh += row.chargeW * kDischargeEfficiency * (i ? .25f : hours);
+            };
+            if (!auto2Dispatch_.plan(kPlanSlots, config, read, write)) { out.reason = "auto2_input"; return out; }
+            ++planningBuilds_;
+            auto2Inputs_.applied();
+        } else {
+            out.pvQualified = relativeTotals_.pvQualified;
+            out.offeredPvWh = relativeTotals_.offeredPvWh;
+            out.usablePvWh = relativeTotals_.usablePvWh;
+        }
+        const float room = std::max(0.0f, (100.0f - lastSoc_) * .01f * fullWh);
+        const float stored = std::min({projectedChargeW_[0], cap, solar * float(kRelativeChargeEfficiency), room / hours});
+        out.relativePricePositive = currentPrice > 0 && active_[first] > 0;
+        out.chargeTargetW = stored;
+        out.directPvCeilingW = out.relativePricePositive ? int(std::clamp(
+            (solar - stored / float(kRelativeChargeEfficiency)) * kDischargeEfficiency, 0.0f, maximum)) : 0;
+        out.batteryCeilingW = out.relativePricePositive && stored <= 0 ? int(std::min({
+            float(economicBudget_.watts[0]), out.availableWh / hours, maximum - out.directPvCeilingW})) : 0;
+        out.reservedWh = std::max(0.0f, out.availableWh - out.batteryCeilingW * hours);
+        out.reason = !out.relativePricePositive ? "auto2_price_stop" : out.batteryCeilingW > 0 ? "auto2_release" :
+            stored > 0 ? "auto2_charge" : out.directPvCeilingW > 0 ? "auto2_direct" : "auto2_hold";
+        out.valid = out.coupledProjection = relativeActive_ = true;
+        projectionCount_ = kPlanSlots;
+        if (build) economicBudget_.finish(true, out.reason);
+        return out;
+    }
+    Auto2Inputs auto2Inputs_;
+    Auto2Dispatch auto2Dispatch_;
+    bool auto2_ = false, auto2Reserve_ = false;
+    float auto2Load_ = -1, auto2Offset_ = -100;
     RelativeTiers relative_;
     DischargeBudget economicBudget_;
     PlanCaptureContext relativeKey_;

@@ -784,7 +784,7 @@
         "topic": "SolarLimiter/Control/Mode",
         "payload_available": "online",
         "payload_not_available": "offline",
-        "value_template": "{{ 'online' if value in ['automatic', 'household_follow', 'charge_priority', 'pv_follow'] else 'offline' }}"
+        "value_template": "{{ 'online' if value in ['automatic', 'auto2', 'household_follow', 'charge_priority', 'pv_follow'] else 'offline' }}"
       }
     ],
     "qos": 1,
@@ -792,12 +792,13 @@
     "optimistic": false,
     "options": [
       "Automatik",
+      "Auto2",
       "Hausverbrauch folger",
       "Batterie-lade-Vorrang",
       "PV-Folger"
     ],
-    "value_template": "{{ {'automatic': 'Automatik', 'household_follow': 'Hausverbrauch folger',\n    'charge_priority': 'Batterie-lade-Vorrang', 'pv_follow': 'PV-Folger'}.get(value, '') }}",
-    "command_template": "{% set modes = {'Automatik': 'automatic', 'Hausverbrauch folger': 'household_follow',\n                'Batterie-lade-Vorrang': 'charge_priority', 'PV-Folger': 'pv_follow'} %}\n{{ {'mode': modes[value], 'expires_at': (as_timestamp(now()) | int) + 30} | to_json }}",
+    "value_template": "{{ {'automatic': 'Automatik', 'auto2': 'Auto2', 'household_follow': 'Hausverbrauch folger',\n    'charge_priority': 'Batterie-lade-Vorrang', 'pv_follow': 'PV-Folger'}.get(value, '') }}",
+    "command_template": "{% set modes = {'Automatik': 'automatic', 'Auto2': 'auto2', 'Hausverbrauch folger': 'household_follow',\n                'Batterie-lade-Vorrang': 'charge_priority', 'PV-Folger': 'pv_follow'} %}\n{{ {'mode': modes[value], 'expires_at': (as_timestamp(now()) | int) + 30} | to_json }}",
     "default_entity_id": "select.solar_limiter_operating_mode",
     "origin": {
       "name": "Owner-authorized energy entity setup",

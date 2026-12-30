@@ -70,6 +70,16 @@ async function check(view) {
   await checkPlan(chart, true);
   const axes = chart.split('yaxis:')[1].split('chart:')[0];
   const axis = id => axes.split('- id: ' + id)[1].split('- id: ')[0];
+  // ApexCharts applies responsive overrides by axis position, not series order.
+  assert.deepEqual([...axes.matchAll(/- id: (\w+)/g)].map(m => m[1]),
+    ['price', 'discharge_w', 'pv_w']);
+  const responsive = chart.match(/^([ ]+)responsive:\r?\n([\s\S]*?)^\1chart:/m);
+  assert.ok(responsive, 'keep the mobile chart override next to apex_config.chart');
+  assert.deepEqual(responsive[2].trimEnd().split(/\r?\n/).map(line => line.slice(responsive[1].length)), [
+    '- breakpoint: 768', '  options:', '    yaxis:',
+    '    - show: true', '    - show: false', '    - show: false'
+  ]);
+  assert.doesNotMatch(axes, /show: false/, 'desktop axes remain visible');
   assert.deepEqual([...chart.matchAll(/yaxis_id: (\w+)/g)].map(m => m[1]),
     ['discharge_w', 'pv_w', 'pv_w', 'price', 'price']);
   assert.doesNotMatch(chart, /sil_configured_maximum_output/);

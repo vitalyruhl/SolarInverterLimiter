@@ -43,6 +43,13 @@ int main() {
         }
     }
     assert(parseOperatingMode("automatic", parsed));
+    assert(isAutomatic(parsed));
+    assert(parseOperatingMode("auto2", parsed) && parsed == OperatingMode::Auto2 && isAutomatic(parsed));
+    assert(!std::strcmp(operatingModeName(parsed), "auto2"));
+    assert(!parseOperatingMode("Auto2", parsed));
+    assert(!parseOperatingMode("auto2 ", parsed));
+    for (auto mode : {OperatingMode::HouseholdFollow, OperatingMode::ChargePriority, OperatingMode::PvFollow})
+        assert(!isAutomatic(mode));
     assert(!parseOperatingMode("Automatic", parsed));
     assert(!parseOperatingMode(nullptr, parsed));
     assert(!parseOperatingMode("household_follow ", parsed));
@@ -65,23 +72,30 @@ int main() {
     in = healthy(); in.bmsValid = false;
     assert(p.update(cfg,in).watts == 850);
     assert(!std::strcmp(p.update(cfg,in).reason,"manual_bms_unverified"));
-    cfg.mode = OperatingMode::Automatic;
-    assert(p.update(cfg,in).handled && p.update(cfg,in).watts == 0);
-    in.automaticPvOnly=in.chargerValid=true; in.chargerW=300;
-    assert(!p.update(cfg,in).handled);
-    in.automaticPvQualified=true;
-    assert(p.update(cfg,in).watts==0);
-    in.automaticPvLimitW=173;
-    assert(p.update(cfg,in).automaticPvFallback && p.update(cfg,in).watts==173);
-    in.chargerValid=false; assert(p.update(cfg,in).handled && !p.update(cfg,in).automaticPvFallback);
-    in.chargerValid=true; in.chargerW=NAN; assert(p.update(cfg,in).handled);
-    in.chargerW=-1; assert(p.update(cfg,in).handled);
-    in=healthy(); in.bmsValid=false; in.automaticPvOnly=false;
-    in.automaticSourceGrace=true;
-    assert(!p.update(cfg,in).handled);
-    in.metersValid=false;assert(p.update(cfg,in).handled&&p.update(cfg,in).watts==0);
-    in.metersValid=true;in.genuineFault=true;assert(p.update(cfg,in).handled&&p.update(cfg,in).watts==0);
-    in = healthy(); assert(!p.update(cfg,in).handled);
+    for (auto mode : {OperatingMode::Automatic, OperatingMode::Auto2}) {
+        cfg.mode = mode;
+        in = healthy(); in.bmsValid = false;
+        assert(p.update(cfg,in).handled && p.update(cfg,in).watts == 0);
+        in.automaticPvOnly=in.chargerValid=true; in.chargerW=300;
+        assert(!p.update(cfg,in).handled);
+        in.automaticPvQualified=true;
+        assert(p.update(cfg,in).watts==0);
+        in.automaticPvLimitW=173;
+        assert(p.update(cfg,in).automaticPvFallback && p.update(cfg,in).watts==173);
+        in.chargerValid=false; assert(p.update(cfg,in).handled && !p.update(cfg,in).automaticPvFallback);
+        in.chargerValid=true; in.chargerW=NAN; assert(p.update(cfg,in).handled);
+        in.chargerW=-1; assert(p.update(cfg,in).handled);
+        in=healthy(); in.bmsValid=false; in.automaticPvOnly=false;
+        in.automaticSourceGrace=true;
+        assert(!p.update(cfg,in).handled);
+        in.metersValid=false;assert(p.update(cfg,in).handled&&p.update(cfg,in).watts==0);
+        in.metersValid=true;in.genuineFault=true;assert(p.update(cfg,in).handled&&p.update(cfg,in).watts==0);
+        in = healthy(); assert(!p.update(cfg,in).handled);
+        in.chargerFault = true; assert(p.update(cfg,in).handled && p.update(cfg,in).watts == 0);
+        in = healthy(); in.transportEnabled = false; assert(p.update(cfg,in).handled && p.update(cfg,in).watts == 0);
+        in = healthy(); in.inverterEnabled = false; assert(p.update(cfg,in).handled && p.update(cfg,in).watts == 0);
+    }
+    in = healthy();
     cfg.mode = OperatingMode::HouseholdFollow;
     in.soc = 1; assert(p.update(cfg,in).watts == 0);
     in.soc = 5; assert(p.update(cfg,in).watts == 0);
@@ -119,6 +133,10 @@ int main() {
         sample.metersValid=true;sample.soc=96;assert(latches.update(follow,sample).watts==0);
     }
     ModeCommand command;
+    const char *auto2Json=R"({"mode":"auto2","expires_at":1800000030})";
+    assert(parseModeCommand(auto2Json,std::strlen(auto2Json),1800000000,command));
+    assert(command.mode==OperatingMode::Auto2 && command.expiresAt==1800000030);
+    assert(!parseModeCommand(auto2Json,std::strlen(auto2Json),1800000030,command));
     const char *pvJson="{\"mode\":\"pv_follow\",\"expires_at\":1800000030}";
     assert(parseModeCommand(pvJson,std::strlen(pvJson),1800000000,command));
     assert(static_cast<unsigned>(command.mode)==3);
@@ -171,10 +189,15 @@ int main() {
     ModeTransaction reboot; reboot.initialize(restored); assert(sameModeSettings(reboot.confirmed(),requested));
     ModeSettings invalid; invalid.mode=static_cast<OperatingMode>(99);
     reboot.initialize(invalid); assert(reboot.confirmed().mode == OperatingMode::Automatic);
-    for(unsigned legacy=0;legacy<=3;++legacy) {
-        requested.mode=static_cast<OperatingMode>(legacy);encodeModeProfile(requested,record);
-        assert(record[5]==legacy && decodeModeProfile(record,sizeof(record),restored));
-        assert(restored.mode==requested.mode);
+    const OperatingMode modes[] = {OperatingMode::Automatic, OperatingMode::HouseholdFollow,
+        OperatingMode::ChargePriority, OperatingMode::PvFollow, OperatingMode::Auto2};
+    for(unsigned index=0;index<5;++index) {
+        requested.mode=modes[index];encodeModeProfile(requested,record);
+        assert(sizeof(record)==16 && record[4]==1 && record[5]==index);
+        assert(decodeModeProfile(record,sizeof(record),restored) && sameModeSettings(restored,requested));
     }
+    requested.mode=static_cast<OperatingMode>(5);
+    encodeModeProfile(requested,record);
+    assert(!decodeModeProfile(record,sizeof(record),restored) && !isAutomatic(requested.mode));
     std::puts("Operating modes policy and transaction tests passed");
 }

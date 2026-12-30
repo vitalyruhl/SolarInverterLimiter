@@ -68,6 +68,7 @@ struct {
 } futurePrices;
 namespace control {
  enum class OperatingMode { Automatic, ChargePriority };
+ bool isAutomatic(OperatingMode mode) { return mode == OperatingMode::Automatic; }
  const char *operatingModeName(OperatingMode mode) {
   return mode == OperatingMode::Automatic ? "automatic" : "charge_priority";
  }

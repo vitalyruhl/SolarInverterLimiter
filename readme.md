@@ -5,10 +5,13 @@ limit to a grid-tie inverter over RS485. It follows household demand from MQTT
 meter data, plans battery discharge against electricity prices and PV forecasts,
 and consumes BMS/MPPT telemetry from SolarBatteryTelemetry (SBT).
 
-Current firmware version: **5.12.0** (`VERSION` in `src/main.cpp`).
+Current firmware version: **5.13.0** (`VERSION` in `src/main.cpp`).
 
 ## Recent changes
 
+- **5.13.0** adds selectable Auto2 with local 36-hour PV and battery scheduling,
+  optional load and price corrections from Home Assistant and the original
+  Auto planner as an independent selection. See [HA integration](docs/home-assistant/README.md).
 - **5.12.0**: Automatic control continues through the remaining quarter-hours
   of a locally calculated plan if battery, Victron or price updates stop.
   Without battery data it debits measured AC output including conversion losses
