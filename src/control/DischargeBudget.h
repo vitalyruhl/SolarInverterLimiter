@@ -107,7 +107,7 @@ public:
             if (!degraded_) requested_ = true;
             markDegraded(now);
         }
-        if (degraded_ && timed_ && uint32_t(now - degradedAt_) > retentionMs_ &&
+        if (degraded_ && !snapshotCoverage && timed_ && uint32_t(now - degradedAt_) > retentionMs_ &&
             (uint32_t(now - validAt_) >= discardMs_ ||
              (utcValid && utc >= snapshot.generatedAt && utc - snapshot.generatedAt >= discardMs_ / 1000UL))) {
             snapshot.reset(0, 0, 0);
@@ -180,9 +180,9 @@ public:
         captured_ = pending_ = true; requested_ = attempted_ = false; captureAt_ = now;
     }
     bool publishDue(uint32_t now) const {
-        // Plans are non-retained on the broker. Replays carry their original generation.
+        // Replays, including held plans, always carry their original generation.
         const bool heartbeat = publishedValid_ && snapshot.valid &&
-            !retained() && uint32_t(now - publishedAt_) >= publishMs_;
+            uint32_t(now - publishedAt_) >= publishMs_;
         return connected_ && (pending_ || heartbeat) && !(snapshot.valid && topicInvalidated_) &&
             (!attempted_ || uint32_t(now - attemptAt_) >= 5000UL);
     }

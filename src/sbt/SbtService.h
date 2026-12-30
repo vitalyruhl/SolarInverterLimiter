@@ -103,6 +103,7 @@ class Service {
 
     struct ControlSnapshot {
         bool bmsValid = false, chargerValid = false, chargerStandby = false, bmsWithinGrace = false, sourcesWithinGrace = false, alarmRestricted = false;
+        bool batteryPermissionKnown = false;
         bool genuineBmsFault = false, chargerFaultKnown = false;
         bool batteryPathAvailable = false, batteryChargeAvailable = false, batteryChargeConfirmed = false, softwareMosLockOnly = false, chargerFault = false;
         bool batteryChargeStateKnown = false; // Diagnostic distinction: blocked is not missing telemetry.
@@ -147,8 +148,10 @@ class Service {
         s.alarmRestricted = receiver_.alarmRestricted();
         s.genuineBmsFault = receiver_.genuineAlarmRestricted();
         s.softwareMosLockOnly = receiver_.softwareMosLockOnly();
-        s.batteryPathAvailable = receiver_.batteryPathAvailable(now);
-        s.batteryDischargeIntentAvailable = receiver_.batteryDischargeIntentAvailable(now);
+        s.batteryPathAvailable = !receiver_.dischargeDenied() && receiver_.batteryPathAvailable(now);
+        s.batteryPermissionKnown = receiver_.dischargeDenied() ||
+            (receiver_.valid("bms/discharge_enabled", now) && receiver_.valid("bms/alarm_bits", now));
+        s.batteryDischargeIntentAvailable = !receiver_.dischargeDenied() && receiver_.batteryDischargeIntentAvailable(now);
         s.batteryChargeAvailable = receiver_.batteryChargeAvailable(now);
         s.batteryChargeConfirmed = receiver_.batteryChargeConfirmed(now);
         s.batteryChargeStateKnown = receiver_.valid("bms/alarm_bits", now) && receiver_.valid("bms/charge_enabled", now);

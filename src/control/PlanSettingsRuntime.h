@@ -134,7 +134,7 @@ class PlanSettingsRuntime {
     Setting fields_[8] = {
         {*this, &PlanLifecycleSettings::planRecalcIntervalS, "planCalcS", "Plan Recalculation Interval (s)", "Planning and Recalculation", 1},
         {*this, &PlanLifecycleSettings::planStaleAfterS, "planStaleS", "Plan Stale After (s)", "Plan Validity and Retention", 2},
-        {*this, &PlanLifecycleSettings::planMaxAgeS, "planMaxAgeS", "Maximum Executable Plan Age (s)", "Plan Validity and Retention", 2, 2},
+        {*this, &PlanLifecycleSettings::planMaxAgeS, "planMaxAgeS", "Normal Plan Age Before Fallback (s)", "Plan Validity and Retention", 2, 2},
         {*this, &PlanLifecycleSettings::planDiscardAfterS, "planHistS", "Plan History Retention (s)", "Plan Validity and Retention", 2, 3},
         {*this, &PlanLifecycleSettings::priceScheduleFreshnessS, "priceFreshS", "Price Schedule Freshness (s)", "Price Schedule Validity", 3},
         {*this, &PlanLifecycleSettings::pvForecastMaxAgeS, "pvFcAgeS", "PV Forecast Maximum Age (s)", "Forecast Freshness", 4},

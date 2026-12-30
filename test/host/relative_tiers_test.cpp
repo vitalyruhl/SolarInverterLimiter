@@ -234,7 +234,8 @@ static void relativePlanLifecycle() {
     assert(tick(1200).retained && prices.economicStale());
     assert(tick(7199).retained && !tick(7200).valid && !prices.economicValid());
 
-    // History expiry during an outage must honor its independent minimum hold.
+    // History remains available through the original 144 slots even when
+    // both history and minimum retention settings have elapsed.
     FuturePrices history;
     settings.planMaxAgeS = 1200;
     settings.planDiscardAfterS = 3600;
@@ -247,7 +248,10 @@ static void relativePlanLifecycle() {
         return history.plan(at+s, 100 + (s-180)*1000, cfg, true, 50, 0, 100, 1, true, .4f, false, 1, 900);
     };
     assert(!advance(7380).valid && history.economicAvailable());
-    assert(!advance(7381).valid && !history.economicAvailable());
+    assert(!advance(7381).valid && history.economicAvailable());
+    constexpr uint32_t coverageS = FuturePrices::kPlanSlots * 900u;
+    assert(!advance(coverageS - 1).valid && history.economicGeneratedAt() == at);
+    assert(!advance(coverageS).valid && !history.economicAvailable());
 
     FuturePrices events;
     settings = PlanLifecycleSettings{};

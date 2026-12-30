@@ -45,18 +45,61 @@ sections:
     - type: markdown
       content: |
         {% set e = 'sensor.solarlimiter_discharge_budget' %}
-        {% set w = state_attr(e, 'w') or [] %}
-        {% set stamp = state_attr(e, 'g') | int(0) %}
-        {% set status = 'sensor.sil_comparison_production_state' %}
-        {% set token = state_attr(status, 'dischargeG') %}
-        {% set age = as_timestamp(now()) - stamp %}
-        {% set live = states(status) == 'ready' and 0 <= as_timestamp(now()) - (state_attr(status, 'received_at') | int(0)) <= 180 %}
-        {% if states(e) == 'ready' and stamp > 0 and age >= -120 and ((token is none and age <= 180) or (live and token == stamp)) %}
-        {% if token is not none and state_attr(status, 'diagnosticPlansRetained') %}**Gehaltene Planung**{% else %}**Plan aktuell**{% endif %} · Erstellt {{ stamp | timestamp_custom('%d.%m. %H:%M:%S') }}
-        {% if (w | max if w else 0) == 0 %}      **keine Batterieentladung eingeplant**.{% else %}SIL Batterieenergie einlagert – bis zu **{{ w | max }} W**.
+        {% set s = 'sensor.sil_comparison_production_state' %}
+        {% set econ = state_attr(s, 'economic') %}
+        {% set econ = econ if econ is mapping else {} %}
+        {% set ts = as_timestamp(now()) %}
+        {% set t = state_attr(e, 't') %}
+        {% set g = state_attr(e, 'g') %}
+        {% set n = state_attr(e, 'n') %}
+        {% set w = state_attr(e, 'w') %}
+        {% set i = ((ts - (t | int(0))) // 900) | int %}
+        {% set fresh = states(s) == 'ready' and 0 <= ts - (state_attr(s, 'received_at') | int(0)) <= 180 %}
+        {% if states(e) in ['ready', 'unavailable', 'unknown'] and state_attr(e, 'valid') is sameas true
+          and state_attr(e, 'v') == 1 and state_attr(e, 'd') == 900
+          and t is integer and g is integer and n is integer
+          and 2 <= n <= 144 and t % 900 == 0 and t <= g < t + 900 and ts >= g
+          and 0 <= i < n and w is sequence and w is not string and w is not mapping
+          and w | count == n and w | select('integer') | list | count == n and w | min >= 0 %}
+        **Entladeplan** · Stand {{ g | timestamp_custom('%d.%m. %H:%M') }} · jetzt bis zu **{{ w[i] }} W**.
+        {% if not fresh or states(e) != 'ready' %}
+        Keine aktuelle Rückmeldung vom SIL. Die Ausführung ist unbestätigt.
+        {% elif state_attr(s, 'manualOverride') is sameas true or state_attr(s, 'configuredMode') in ['household_follow', 'charge_priority', 'pv_follow'] %}
+        Manuelle Betriebsart. Der Plan dient nur zur Anzeige.
+        {% elif state_attr(s, 'dischargeG') != g or econ.get('g') != g %}
+        Der SIL hat diesen Planstand für die Ausführung noch nicht bestätigt.
+        {% elif econ.get('available') and econ.get('valid') and econ.get('applied') %}
+        {% if econ.get('retained') or econ.get('stale') or state_attr(s, 'diagnosticPlansRetained') %}
+        **Der SIL nutzt den letzten Plan weiter.** Die Neuberechnung steht aus.
+        {% else %}
+        Der SIL nutzt diesen Plan.
         {% endif %}
         {% else %}
-        **Noch kein aktueller, gültiger Entladeplan.**
+        Der SIL nutzt diesen Plan derzeit nicht.
+        {% endif %}
+        {% elif states(e) in ['unavailable', 'unknown'] %}
+        **Keine aktuelle Planmeldung.** Die Grafik zeigt den letzten gespeicherten Stand, sofern er noch gilt. Die Ausführung ist unbestätigt.
+        {% else %}
+        **Kein Entladeplan für die aktuelle Viertelstunde.**
+        {% endif %}
+        {% set inputs = namespace(missing=[]) %}
+        {% for key, name in [('bms', 'Batterie'), ('victron', 'Victron')] %}
+        {% if states('binary_sensor.sbt_' ~ key ~ '_availability') != 'on' or states('sensor.sbt_' ~ key ~ '_health') not in ['fresh', 'ok'] %}
+        {% set inputs.missing = inputs.missing + [name] %}
+        {% endif %}
+        {% endfor %}
+        {% set prices = 'sensor.sil_production_price_input' %}
+        {% if states(prices) != 'ready' or state_attr(prices, 'held') or ts - (state_attr(prices, 'lastPublishedAt') | int(0)) > 180 %}
+        {% set inputs.missing = inputs.missing + ['Strompreise'] %}
+        {% endif %}
+        {% if inputs.missing %}
+        **Fehlende oder veraltete Daten in HA** · {{ inputs.missing | join(', ') }}
+        {% endif %}
+        {% set pv = 'sensor.shed_pv_forecast_status' %}
+        {% set published = state_attr(pv, 'revision') | int(0) %}
+        {% if published > 0 and as_timestamp(now()) - published >= 3600 %}
+
+        **PV-Prognose** · Letzte Aktualisierung {{ published | timestamp_custom('%d.%m. %H:%M') }} Uhr.
         {% endif %}
 
         {% set pc='sensor.sil_comparison_production_config' %}
@@ -70,6 +113,7 @@ sections:
         title: Entladeplan mit Solarprognose (36 h)
         show_states: false
       graph_span: 39h
+      update_interval: 1min
       span:
         start: minute
         offset: -3h
@@ -79,7 +123,7 @@ sections:
       series:
       - entity: sensor.solarlimiter_discharge_budget
         name: Entladebudget (Batterie)
-        yaxis_id: power_w
+        yaxis_id: discharge_w
         unit: W
         float_precision: 0
         type: line
@@ -91,19 +135,35 @@ sections:
           extremas: false
         data_generator: |-
           const nowMs = Date.now(), windowStart = start.getTime(), windowEnd = end.getTime();
-          const a = entity?.attributes;
-          if (entity?.state !== 'ready' || !a || a.valid !== true || a.v !== 1 ||
+          const offline = ['unavailable', 'unknown'].includes(entity?.state);
+          if (!offline && entity?.state !== 'ready') return [];
+          let a = entity?.attributes;
+          if (offline && a?.valid === undefined && entity.entity_id) {
+            // Recover one original plan after an HA restart. Never undo an explicit invalidation.
+            const id = entity.entity_id;
+            let until = nowMs;
+            for (const minutes of [15, 180, 2160]) {
+              const from = nowMs - minutes * 60000;
+              const rows = await hass.callWS({type: 'history/history_during_period',
+                start_time: new Date(from).toISOString(), end_time: new Date(until).toISOString(),
+                entity_ids: [id], minimal_response: false, no_attributes: false, significant_changes_only: false
+              }).catch(() => null);
+              if (!rows) return [];
+              const last = rows[id]?.findLast(row => row.s === 'ready' || row.s === 'invalid');
+              if (last) {
+                a = last.s === 'ready' ? last.a : null;
+                break;
+              }
+              until = from;
+            }
+          }
+          if (a?.valid !== true || a.v !== 1 ||
               !Number.isInteger(a.g) || !Number.isInteger(a.t) || a.d !== 900 ||
               !Number.isInteger(a.n) || a.n < 2 || a.n > 144 || !Array.isArray(a.w) || a.w.length !== a.n ||
               a.t % 900 !== 0 || a.g < a.t || a.g >= a.t + a.d ||
               a.w.some(w => !Number.isInteger(w) || w < 0)) return [];
           const generatedMs = a.g * 1000, coverageEnd = (a.t + a.n * a.d) * 1000;
-          const status = hass.states['sensor.sil_comparison_production_state'];
-          const meta = status?.attributes;
-          const bound = Number.isInteger(meta?.dischargeG);
-          const live = status?.state === 'ready' && meta?.dischargeG === a.g &&
-            nowMs >= meta.received_at * 1000 && nowMs - meta.received_at * 1000 <= 180000;
-          if ((bound ? !live : nowMs - generatedMs > 180000) || generatedMs - nowMs > 120000 || nowMs >= coverageEnd) return [];
+          if (generatedMs - nowMs > 120000 || nowMs >= coverageEnd) return [];
           const points = [];
           for (let i = 0; i < a.n; ++i) {
             const intervalStart = (a.t + i * a.d) * 1000;
@@ -113,9 +173,9 @@ sections:
             points.push([at, a.w[i]], [stop, a.w[i]]);
           }
           return points;
-      - entity: sensor.solarlimiter_charge_plan
+      - entity: sensor.shed_pv_forecast_status
         name: PV-Prognose
-        yaxis_id: power_w
+        yaxis_id: pv_w
         unit: W
         float_precision: 0
         type: area
@@ -127,64 +187,47 @@ sections:
         extend_to: false
         show:
           extremas: true
+          legend_value: false
         data_generator: |-
-          const pvHistory = await (async () => {
-            const histStart = start.getTime(), histEnd = Math.min(Date.now(), end.getTime());
-            if (!entity?.entity_id || histEnd <= histStart) return [];
-            let rows;
-            try {
-              rows = (await hass.callWS({type: 'history/history_during_period', start_time: new Date(histStart - 900000).toISOString(),
-                end_time: new Date(histEnd).toISOString(), entity_ids: [entity.entity_id], minimal_response: false,
-                no_attributes: false, significant_changes_only: false}))?.[entity.entity_id] ?? [];
-            } catch (e) { return []; }
+          const now = Date.now(), left = start.getTime(), right = end.getTime();
+          const valid = (s, a) => ['calibrated', 'uncalibrated'].includes(s) &&
+            Number.isInteger(a?.forecast_start) && a.forecast_start % 900 === 0 &&
+            Number.isInteger(a.revision) && a.revision >= a.forecast_start && a.revision < a.forecast_start + 900 &&
+            Array.isArray(a.forecast_w) && a.forecast_w.length > 0 && a.forecast_w.length <= 144 &&
+            a.forecast_w.every(w => w === null || (Number.isInteger(w) && w >= 0 && w <= 12000));
+          const points = [];
+          const add = (t, w, from, until) => {
+            const x = Math.max(t, from), y = Math.min(t + 900000, until);
+            if (y <= x) return;
+            const last = points.at(-1);
+            if (last && last[0] < x && last[1] !== null) points.push([last[0], null]);
+            points.push([x, w], [y, w]);
+          };
+          if (left < now && entity?.entity_id) {
+            const id = entity.entity_id;
+            const rows = await hass.callWS({type: 'history/history_during_period',
+              start_time: new Date(left - 900000).toISOString(), end_time: new Date(Math.min(now, right)).toISOString(),
+              entity_ids: [id], minimal_response: false, no_attributes: false, significant_changes_only: false
+            }).catch(() => ({}));
             const slots = new Map();
-            for (const row of rows) {
-              const a = row.a;
-              if (row.s !== 'ready' || !a || a.valid !== true || a.v !== 1 || a.kind !== 'intent_projection' || a.d !== 900 ||
-                  !Number.isInteger(a.t) || a.t % 900 !== 0 || !Array.isArray(a.s) ||
-                  !Number.isInteger(a.s[0]) || a.s[0] < 0 || a.s[0] > 12000) continue;
-              slots.set(a.t, a.s[0]);
+            for (const {s, a} of rows?.[id] ?? []) {
+              if (!valid(s, a)) continue;
+              for (let i = 0; i < a.forecast_w.length; ++i) {
+                const t = (a.forecast_start + i * 900) * 1000;
+                if (t >= now || t >= right) break;
+                if (t + 900000 > left) slots.set(t, a.forecast_w[i]);
+              }
             }
-            const points = [];
-            let lastStop = null;
-            for (const t of [...slots.keys()].sort((x, y) => x - y)) {
-              const at = Math.max(t * 1000, histStart), stop = Math.min((t + 900) * 1000, histEnd);
-              if (stop <= at) continue;
-              if (lastStop !== null && at > lastStop) points.push([lastStop, null]);
-              points.push([at, slots.get(t)], [stop, slots.get(t)]);
-              lastStop = stop;
-            }
-            return points;
-          })();
-          const pvLive = await (async () => {
-            const nowMs = Date.now(), windowStart = start.getTime(), windowEnd = end.getTime();
-            const a = entity?.attributes;
-            if (entity?.state !== 'ready' || !a || a.valid !== true || a.v !== 1 || a.kind !== 'intent_projection' ||
-                !Number.isInteger(a.g) || !Number.isInteger(a.t) || a.d !== 900 ||
-                !Number.isInteger(a.n) || a.n < 2 || a.n > 144 || !Array.isArray(a.s) || a.s.length !== a.n ||
-                a.t % 900 !== 0 || a.g < a.t || a.g >= a.t + a.d ||
-                a.s.some(v => v !== null && (!Number.isInteger(v) || v < 0 || v > 12000))) return [];
-            const generatedMs = a.g * 1000, coverageEnd = (a.t + a.n * a.d) * 1000;
-            const status = hass.states['sensor.sil_comparison_production_state'];
-            const meta = status?.attributes;
-            const bound = Number.isInteger(meta?.chargeG);
-            const live = status?.state === 'ready' && meta?.chargeG === a.g &&
-              nowMs >= meta.received_at * 1000 && nowMs - meta.received_at * 1000 <= 180000;
-            if ((bound ? !live : nowMs - generatedMs > 180000) || generatedMs - nowMs > 120000 || nowMs >= coverageEnd) return [];
-            const points = [];
-            for (let i = 0; i < a.n; ++i) {
-              const intervalStart = (a.t + i * a.d) * 1000;
-              const at = Math.max(intervalStart, generatedMs, windowStart, nowMs);
-              const stop = Math.min(intervalStart + a.d * 1000, windowEnd);
-              if (stop <= at) continue;
-              points.push([at, a.s[i]], [stop, a.s[i]]);
-            }
-            return points;
-          })();
-          return pvHistory.concat(pvLive);
+            for (const [t, w] of slots) add(t, w, left, Math.min(now, right));
+          }
+          const a = entity?.attributes;
+          if (valid(entity?.state, a) && a.revision * 1000 <= now + 120000) {
+            a.forecast_w.forEach((w, i) => add((a.forecast_start + 900 * i) * 1000, w, Math.max(left, now), right));
+          }
+          return points;
       - entity: sensor.solarlimiter_charge_plan
         name: PV Vorhalten
-        yaxis_id: power_w
+        yaxis_id: pv_w
         unit: W
         float_precision: 0
         type: area
@@ -195,21 +238,38 @@ sections:
         extend_to: false
         show:
           extremas: false
+          legend_value: false
         data_generator: |-
           const nowMs = Date.now(), windowStart = start.getTime(), windowEnd = end.getTime();
-          const a = entity?.attributes;
-          if (entity?.state !== 'ready' || !a || a.valid !== true || a.v !== 1 || a.kind !== 'intent_projection' ||
+          const offline = ['unavailable', 'unknown'].includes(entity?.state);
+          if (!offline && entity?.state !== 'ready') return [];
+          let a = entity?.attributes;
+          if (offline && a?.valid === undefined && entity.entity_id) {
+            // Recover one original plan after an HA restart. Never undo an explicit invalidation.
+            const id = entity.entity_id;
+            let until = nowMs;
+            for (const minutes of [15, 180, 2160]) {
+              const from = nowMs - minutes * 60000;
+              const rows = await hass.callWS({type: 'history/history_during_period',
+                start_time: new Date(from).toISOString(), end_time: new Date(until).toISOString(),
+                entity_ids: [id], minimal_response: false, no_attributes: false, significant_changes_only: false
+              }).catch(() => null);
+              if (!rows) return [];
+              const last = rows[id]?.findLast(row => row.s === 'ready' || row.s === 'invalid');
+              if (last) {
+                a = last.s === 'ready' ? last.a : null;
+                break;
+              }
+              until = from;
+            }
+          }
+          if (a?.valid !== true || a.v !== 1 || a.kind !== 'intent_projection' ||
               !Number.isInteger(a.g) || !Number.isInteger(a.t) || a.d !== 900 ||
               !Number.isInteger(a.n) || a.n < 2 || a.n > 144 || !Array.isArray(a.w) || a.w.length !== a.n ||
               a.t % 900 !== 0 || a.g < a.t || a.g >= a.t + a.d ||
               a.w.some(w => w !== null && (!Number.isInteger(w) || w < 0 || w > 12000))) return [];
           const generatedMs = a.g * 1000, coverageEnd = (a.t + a.n * a.d) * 1000;
-          const status = hass.states['sensor.sil_comparison_production_state'];
-          const meta = status?.attributes;
-          const bound = Number.isInteger(meta?.chargeG);
-          const live = status?.state === 'ready' && meta?.chargeG === a.g &&
-            nowMs >= meta.received_at * 1000 && nowMs - meta.received_at * 1000 <= 180000;
-          if ((bound ? !live : nowMs - generatedMs > 180000) || generatedMs - nowMs > 120000 || nowMs >= coverageEnd) return [];
+          if (generatedMs - nowMs > 120000 || nowMs >= coverageEnd) return [];
           const points = [];
           for (let i = 0; i < a.n; ++i) {
             const intervalStart = (a.t + i * a.d) * 1000;
@@ -279,43 +339,36 @@ sections:
             x.predictionPremium12hPct!==q.predictionPremium12hPct||x.predictionPremium24hPct!==q.predictionPremium24hPct||
             x.predictionPremiumPct!==q.predictionPremiumPct||![p12,p24].every(v=>Number.isFinite(v)&&v>=0&&v<=100))) return [];
           return a.p.map((v,i)=>{const p=v/1e6,t=a.t+i*900,h=t-at,rate=steps?(h<=43200?p12:h<=86400?p24:pct):pct;return [t*1000,a.o[i]===2?p+Math.abs(p)*rate/100:p];}).filter(([t])=>t>=start.getTime()&&t<end.getTime());
-      - entity: sensor.sil_configured_maximum_output
-        name: SIL configured maximum output
-        yaxis_id: power_w
-        type: line
-        color: '#00000000'
-        opacity: 0
-        stroke_width: 0
-        extend_to: false
-        show:
-          in_chart: true
-          in_legend: false
-          in_header: false
-          extremas: false
-          datalabels: false
-        data_generator: |-
-          const limit = Number(entity?.state), a = entity?.attributes;
-          if (!a || a.v !== 1 || a.valid !== true || !Number.isInteger(limit) || limit <= 0 || limit !== a.maxOutputW) return [];
-          return [[start.getTime(), limit + 100], [end.getTime(), limit + 100]];
       experimental:
         color_threshold: true
       yaxis:
       - id: price
         decimals: 3
-        min: 0
+        min: auto
+        max: auto
         apex_config:
           title:
             text: €/kWh
           tickAmount: 4
-      - id: power_w
+      - id: discharge_w
         opposite: true
         decimals: 0
         min: 0
-        max: auto
+        max: 1000
         apex_config:
           forceNiceScale: false
           title:
-            text: W
+            text: Akku (W)
+          tickAmount: 4
+      - id: pv_w
+        opposite: true
+        decimals: 0
+        min: 0
+        max: 2040
+        apex_config:
+          forceNiceScale: false
+          title:
+            text: PV (W)
           tickAmount: 4
       apex_config:
         chart:
@@ -329,7 +382,6 @@ sections:
           - 1
           - 1
           - 1
-          - 0
           curve: stepline
         markers:
           size: 0

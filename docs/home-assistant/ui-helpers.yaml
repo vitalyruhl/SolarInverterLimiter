@@ -33,12 +33,12 @@ template:
       {% set w = state_attr(e, 'w') %}
       {% set ts = as_timestamp(now()) %}
       {% set i = ((ts - (t | int(0))) // 900) | int %}
-      {{ states(e) == 'ready' and state_attr(e, 'valid') == true
+      {{ states(e) in ['ready', 'unavailable', 'unknown'] and state_attr(e, 'valid') is sameas true
         and state_attr(e, 'v') == 1 and state_attr(e, 'd') == 900
         and t is integer and g is integer and n is integer
         and n >= 2 and n <= 144 and t % 900 == 0
-        and g >= t and g < t + 900 and ts >= g and ts - g <= 180
-        and i >= 0 and i < n and w is sequence and w is not string
+        and g >= t and g < t + 900 and ts >= g
+        and i >= 0 and i < n and w is sequence and w is not string and w is not mapping
         and w | count == n and w | select('integer') | list | count == n
         and w | min >= 0 }}
     state: |-
@@ -49,12 +49,12 @@ template:
       {% set w = state_attr(e, 'w') %}
       {% set ts = as_timestamp(now()) %}
       {% set i = ((ts - (t | int(0))) // 900) | int %}
-      {% if states(e) == 'ready' and state_attr(e, 'valid') == true
+      {% if states(e) in ['ready', 'unavailable', 'unknown'] and state_attr(e, 'valid') is sameas true
         and state_attr(e, 'v') == 1 and state_attr(e, 'd') == 900
         and t is integer and g is integer and n is integer
         and n >= 2 and n <= 144 and t % 900 == 0
-        and g >= t and g < t + 900 and ts >= g and ts - g <= 180
-        and i >= 0 and i < n and w is sequence and w is not string
+        and g >= t and g < t + 900 and ts >= g
+        and i >= 0 and i < n and w is sequence and w is not string and w is not mapping
         and w | count == n and w | select('integer') | list | count == n
         and w | min >= 0 %}
       {{ w[i] }}

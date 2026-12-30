@@ -8,7 +8,7 @@ With `Limiter Enabled` on, the modes operate as follows:
 
 | Mode | Behavior |
 | --- | --- |
-| `automatic` | Economic controller, PID, forecasts and output correction. Battery grace and automatic PV fallback require commissioned installation limits. Their default ceiling is zero. |
+| `automatic` | Economic controller, PID, forecasts and output correction. A qualified local plan continues through covered slots during a telemetry gap. Separate battery grace and PV fallback strategies require commissioned installation limits. |
 | `household_follow` | `clamp(measured inverter AC + signed grid power + correction, 0, MAX)`, with correction applied once before clamping. Explicit selection permits missing BMS feedback and reports `manual_bms_unverified`. |
 | `charge_priority` | Holds output below the configured charge threshold (default 80% since 5.8.1, previously 95%). Between the threshold and 100%, the default inverter share is 10% (previously 0%). At 100%, household following latches until SOC drops below the threshold. |
 | `pv_follow` | Uses only fresh measured PV: `min(charger DC W * 0.90, clamp(measured household W + correction, 0, MAX))`. Excess PV remains available for battery charging; night-time zero PV produces zero output. |
@@ -85,16 +85,23 @@ physical battery isolation is the boundary. Missing BMS feedback never establish
 that physical isolation. A remembered genuine discharge restriction still stops
 manual following.
 
-In automatic mode, a battery telemetry outage can carry a previously approved
-discharge only within the original source deadline and a conservative energy
-budget. The calculation starts at the source sample time and deducts
-worst-case discharge and other battery loads. It also reserves energy for the
-next control interval. The previous budget, command and current plan limit
-still cap output. Commissioning requires lower bounds for capacity, voltage
-and efficiency, upper bounds for discharge and other loads, SOC and energy
-margins, and an upper bound on the control interval.
+In automatic mode, a qualified local plan keeps its original quarter-hour
+boundaries when battery, Victron or price updates stop. Each slot limits
+battery output to the planned watts and the energy available for the time
+left in that slot. During a BMS outage, SIL debits measured AC output with
+conversion losses and credits no predicted charging. With missing meter
+feedback it stops output and accounts for the configured maximum.
 
-When BMS feedback is missing or the relative plan is unavailable, the
+Battery discharge requires an established reserve allowance and previous
+permission. A known denial, genuine alarm, nonpositive price, explicit price
+withdrawal or the end of coverage blocks planned discharge. The controller
+uses the covered price if the current price is unavailable. A fresh eligible
+projection replaces the held plan. A restart clears the in-memory plan and
+requires a new calculation.
+
+The separate battery grace strategy uses the original source deadline and
+commissioned limits for capacity, voltage, efficiency, loads and margins.
+When no qualified slot can cover the outage, the
 `pv_limited_fallback` strategy requires fresh Victron and AC measurements,
 qualified protection inputs and a commissioned AC fraction of measured charger
 power. It caps output at corrected household demand and the inverter maximum.

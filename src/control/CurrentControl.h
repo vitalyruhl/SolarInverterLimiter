@@ -40,6 +40,8 @@ struct CurrentInputs {
     uint32_t bmsSequence = 0;
     uint32_t chargerSequence = 0;
     bool futureValid = false;
+    bool autonomousSlot = false;
+    bool batteryPermissionKnown = false;
     bool relativePricePositive = false;
     int futurePvCeilingW = 0;
     const char* futurePriceTier = "unknown";
@@ -111,6 +113,22 @@ public:
         if (price && (in.price < 0 || (cfg.relativeTimePolicy && in.price == 0))) return stop(out, "negative_price");
         if (!in.metersValid || !std::isfinite(in.householdW)) return stop(out, "meters_missing");
         if (in.chargerFault) return stop(out, "charger_fault");
+        if (cfg.relativeTimePolicy && in.autonomousSlot && in.futureValid) {
+            if (in.knownSourceFault) return stop(out, "source_alarm");
+            // An outage cannot qualify the initial reserve latch or bypass a reported veto.
+            const int battery = out.reserveAllowed ? forecastLimit : 0;
+            const int solar = charger ? std::max(0, in.futurePvCeilingW) : 0;
+            pauseDynamics();
+            out.ceilingW = std::min(maximumW, battery + solar);
+            out.economicPlanApplied = true;
+            out.sourceGrace = !bms;
+            out.strategy = battery > 0 ? "discharge" : "preserve";
+            out.reason = in.futureReason;
+            out.chargeTargetValid = charger && in.futureChargeTargetW > 0;
+            out.chargeTargetW = out.chargeTargetValid ? in.futureChargeTargetW : 0;
+            out.direct = out.ceilingW <= 0;
+            return out;
+        }
         if (batteryGraceActive_ && !in.bmsWithinGrace) return stop(out, "source_timeout");
         const bool planMissing = cfg.relativeTimePolicy && !in.futureValid;
         const bool holdingBattery = !dischargeAvailable && batteryGraceAllowed(in);

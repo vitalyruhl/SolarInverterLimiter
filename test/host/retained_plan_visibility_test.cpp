@@ -148,10 +148,12 @@ static void outageRetention(Results &results, const Plan &original, uint32_t ini
         unchangedSnapshot(results, publication, expected.data(), label + " outage " + std::to_string(elapsed) + "ms");
         results.expect(publication.retained() && publication.degradedSince() == degradedMs,
                        label + " original outage time " + std::to_string(elapsed) + "ms");
-        results.expect(!publication.publishDue(nowMs), label + " historical replay blocked " + std::to_string(elapsed) + "ms");
+        results.expect(publication.publishDue(nowMs) == (elapsed == 299999u),
+                       label + " retained heartbeat is paced " + std::to_string(elapsed) + "ms");
+        if (elapsed == 299999u) publication.published(true, nowMs);
     }
 
-    // No final history expiry has been approved; do not invent a cutoff.
+    // The minimum hold alone cannot expire the historical generation.
     const uint32_t afterMinimum = degradedMs + 300001u;
     publication.observe(afterMinimum, degradedUtc + 300u, 2, false, true, false);
     publication.select(failed, afterMinimum, 2);
@@ -164,14 +166,15 @@ static void outageRetention(Results &results, const Plan &original, uint32_t ini
     publication.observe(laterMs, laterUtc, 2, false, true, false);
     publication.select(failed, laterMs, 2);
     unchangedSnapshot(results, publication, expected.data(), label + " after one hour");
-    results.expect(!publication.publishDue(laterMs), label + " old valid payload still withheld");
+    results.expect(publication.publishDue(laterMs), label + " original generation remains publishable");
+    publication.published(true, laterMs);
 
     publication.observe(laterMs + 100u, laterUtc, 2, true, false, true);
     publication.qualification(true);
     publication.select(failed, laterMs + 100u, 2);
     results.expect(publication.retained() && publication.degradedSince() == degradedMs,
                    label + " partial recovery and failed rebuild do not end outage");
-    results.expect(!publication.publishDue(laterMs + 100u), label + " partial recovery cannot replay history");
+    results.expect(!publication.publishDue(laterMs + 100u), label + " partial recovery cannot trigger a duplicate");
     Plan replacement = original;
     replacement.generatedAt = laterUtc + 1u;
     replacement.start = replacement.generatedAt - replacement.generatedAt % 900u;
@@ -252,7 +255,7 @@ static void expiredSnapshotRequestsNewCapture(Results &results, const Plan &orig
     results.expect(publication.retained() && publication.degradedSince() == expiredMs,
                    label + " expired snapshot is historical");
     results.expect(publication.captureDue(expiredMs), label + " slot expiry requests immediate capture");
-    results.expect(!publication.publishDue(expiredMs), label + " expired snapshot is not replayed");
+    results.expect(!publication.publishDue(expiredMs), label + " slot expiry does not bypass heartbeat pacing");
 
     Plan replacement = original;
     replacement.generatedAt = expiredUtc;
@@ -364,7 +367,9 @@ static void clockRollbackRetainsThenAcceptsNewEpoch(Results &results, const Plan
         unchangedSnapshot(results, publication, expected.data(), label + " rollback retention " + std::to_string(elapsed));
         results.expect(publication.retained() && publication.degradedSince() == jumpMs,
                        label + " rollback original outage time " + std::to_string(elapsed));
-        results.expect(!publication.publishDue(jumpMs + elapsed), label + " rollback history withheld");
+        results.expect(publication.publishDue(jumpMs + elapsed) == (elapsed == 299999u),
+                       label + " rollback leaves heartbeat pacing intact");
+        if (elapsed == 299999u) publication.published(true, jumpMs + elapsed);
     }
 
     publication.observe(jumpMs + 300001u, correctedUtc + 300u, 1, true, false, true);
@@ -407,11 +412,25 @@ static void publicationTiming(Results &results, const Plan &original) {
     p.observe(outage + 600000, kGenerated + 4100, 1, false, false, true);
     results.expect(p.retained() && p.snapshot.generatedAt == kGenerated, "outage retention includes its last millisecond");
     p.observe(outage + 600001, kGenerated + 4100, 1, false, false, true);
-    results.expect(!p.planAvailable() && p.publishDue(outage + 600001), "expired history is invalidated after outage minimum");
+    const uint32_t coverageS = original.count * 900u;
+    if (coverageS > 4100u) {
+        results.expect(p.retained() && p.snapshot.generatedAt == kGenerated,
+                       "covered slots outlive an earlier history deadline");
+        p.observe(100 + (coverageS - 1) * 1000, kGenerated + coverageS - 1, 1, false, false, true);
+        results.expect(p.planAvailable(), "last second of the original horizon remains available");
+        p.observe(100 + coverageS * 1000, kGenerated + coverageS, 1, false, false, true);
+        results.expect(!p.planAvailable() && p.publishDue(100 + coverageS * 1000),
+                       "expired history is invalidated at the end of coverage");
+    } else {
+        results.expect(!p.planAvailable() && p.publishDue(outage + 600001),
+                       "already uncovered history expires after the outage minimum");
+    }
 }
 
 int main() {
     Results results;
+    publicationTiming(results, originalDischarge(2));
+    publicationTiming(results, originalCharge(2));
     publicationTiming(results, originalDischarge(144));
     publicationTiming(results, originalCharge(144));
     noPreviousPlanRemainsUnavailable<DischargeBudget>(results, "discharge");

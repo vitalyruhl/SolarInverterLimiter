@@ -5,6 +5,7 @@
 #include "control/OutputCorrection.h"
 #include "control/PlanCaptureContext.h"
 #include "control/PlanLifecycleSettings.h"
+#include "control/PlanContinuity.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -67,6 +68,7 @@ struct SourceSnapshot {
     bool bmsWithinGrace = false, sourcesWithinGrace = false, alarmRestricted = false;
     bool genuineBmsFault = false, chargerFaultKnown = false;
     bool batteryPathAvailable = false, batteryChargeAvailable = false, batteryChargeConfirmed = false;
+    bool batteryPermissionKnown = true;
     bool softwareMosLockOnly = false, chargerFault = false, batteryChargeStateKnown = false;
     bool batteryDischargeIntentAvailable = false;
     float soc = 0, batteryW = 0, chargerW = 0, chargerVoltageV = 0, batteryVoltageV = 0;
@@ -103,6 +105,7 @@ static control::ModeDecision modeDecision;
 static control::CurrentDecision currentDecision;
 static control::TelemetryAge telemetryAge;
 static control::FuturePrices futurePrices;
+static control::PlanContinuity continuity;
 static control::PvForecast pvForecast;
 static control::FuturePlan futurePlan;
 static control::DischargeBudgetPublication dischargeBudget;
@@ -151,6 +154,7 @@ static void resetFixture(control::OperatingMode mode) {
     telemetryAge = control::TelemetryAge{};
     sbtInputs.snapshot = SourceSnapshot{};
     futurePrices.clear();
+    continuity = control::PlanContinuity{};
     pvForecast.clear();
     dischargeBudget = control::DischargeBudgetPublication{};
     chargePlan = control::ChargePlanPublication{};

@@ -31,6 +31,7 @@ struct FuturePlan {
 
 // Published quarter-hour prices in micro EUR/kWh. No persistence or heap cache.
 class FuturePrices {
+    friend class PlanContinuity;
 public:
     static constexpr unsigned kSlots = 288, kChunk = 24, kPlanSlots = 144;
     static_assert(kPlanSlots == DischargeBudget::kSlots, "Trace must cover the entire allocation window");
@@ -170,7 +171,8 @@ public:
                 utc >= economicBudget_.start && (utc - economicBudget_.start) / 900 < economicBudget_.count &&
                 ageMs_ < uint64_t(timing_.planMaxAgeS) * 1000;
             if (!result.valid || result.retained) degraded_ = true;
-            if (ageMs_ >= uint64_t(timing_.planDiscardAfterS) * 1000 &&
+            if (uint64_t(utc) >= uint64_t(economicBudget_.start) + economicBudget_.count * 900ULL &&
+                ageMs_ >= uint64_t(timing_.planDiscardAfterS) * 1000 &&
                 (!degraded_ || degradedMs_ > uint64_t(timing_.planRetentionS) * 1000)) {
                 economicBudget_.reset(0, 0, 0);
                 economicValid_ = economicQualified_ = degraded_ = false;
@@ -394,7 +396,7 @@ public:
     uint32_t revision() const { return activeRevision_; }
     uint32_t contentRevision() const { return contentRevision_; }
     unsigned slots() const { return activeCount_; }
-    // Diagnostic lookup only; never advances the measured-energy ledger or planner cache.
+    // Read a covered quarter-hour without changing the energy ledger or planner cache.
     bool priceAt(uint32_t utc, float factor, float &price) const {
         if (!activeCount_ || !std::isfinite(factor) || factor <= 0 || factor > 5 ||
             utc < activeStart_ || uint64_t(utc) >= uint64_t(activeStart_) + activeCount_ * 900ULL ||

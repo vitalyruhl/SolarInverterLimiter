@@ -34,6 +34,7 @@
 #include "control/TelemetryAge.h"
 #include "control/NumericSafety.h"
 #include "control/FuturePrices.h"
+#include "control/PlanContinuity.h"
 #include "control/ShadowProfile.h"
 #include "control/PlanCaptureContext.h"
 #include "control/PvForecast.h"
@@ -125,7 +126,7 @@ static constexpr uint32_t kI2cHz = 400000;
 #endif
 
 #ifndef VERSION
-#define VERSION "5.11.2"
+#define VERSION "5.12.0"
 #endif
 
 static sil::RuntimeDiagnostics runtimeDiagnostics;
@@ -553,6 +554,7 @@ static control::ModeDecision modeDecision;
 static control::CurrentDecision currentDecision;
 static control::TelemetryAge telemetryAge;
 static control::FuturePrices futurePrices;
+static control::PlanContinuity continuity;
 static control::PvForecast pvForecast;
 static String pvScheduleTopic;
 static bool pvScheduleSubscribed = false;
@@ -2298,6 +2300,7 @@ static void publishMqttNow()
             lmg.logTag(LL::Warn, "FORECAST", "old topic unsubscribe failed");
         priceScheduleSubscribed = false;
         futurePrices.clear();
+        continuity = control::PlanContinuity{};
         futurePlan = control::FuturePlan{};
         priceScheduleTopic = inputTopic;
         nextScheduleSubscribeMs = 0;
@@ -2618,14 +2621,17 @@ static void processRS485Tick()
         control::checkedFloatToInt(measuredGridW, signedGridPowerW);
     const bool inverterFresh = telemetryAge.read(control::TelemetryAge::Inverter, telemetryNowMs, control::kGridAcStaleMs, measuredInverterW) &&
         control::checkedFloatToInt(measuredInverterW, currentInverterOutputW);
-    const bool priceFresh = telemetryAge.read(control::TelemetryAge::Price, telemetryNowMs, 1200000UL, measuredPrice);
+    const uint32_t utc = uint32_t(time(nullptr));
+    const bool scalarFresh = telemetryAge.read(control::TelemetryAge::Price, telemetryNowMs, 1200000UL, measuredPrice);
+    const bool priceFresh = scalarFresh || (preparedSettings.relativeTimePolicy && futurePrices.priceAt(utc, 1, measuredPrice));
     const int offset = limiterSettings.inputCorrectionOffset.get();
     const int gridImportW = max(signedGridPowerW, 0);
     const int gridExportW = control::nonnegativeExportMagnitude(signedGridPowerW);
     const bool negativePriceForceMinEnabled = limiterSettings.forceMinOnNegativePrice.get();
     const bool negativePriceSetZeroEnabled = !negativePriceForceMinEnabled && limiterSettings.setZeroOnNegativePrice.get();
-    const bool negativePriceMinActive = negativePriceActive && negativePriceForceMinEnabled;
-    const bool negativePriceZeroActive = negativePriceActive && negativePriceSetZeroEnabled;
+    const bool negative = scalarFresh ? negativePriceActive : priceFresh && measuredPrice < 0;
+    const bool negativePriceMinActive = negative && negativePriceForceMinEnabled;
+    const bool negativePriceZeroActive = negative && negativePriceSetZeroEnabled;
     const int negativePriceOverrideTarget = negativePriceZeroActive ? 0 : (negativePriceMinActive ? configuredMin : -1);
     if (negativePriceOverrideTarget != lastNegativePriceOverrideTarget)
     {
@@ -2652,6 +2658,7 @@ static void processRS485Tick()
         !source.genuineBmsFault && !source.chargerFault;
     inputs.alarmRestricted = source.alarmRestricted;
     inputs.bmsValid = source.bmsValid;
+    inputs.batteryPermissionKnown = source.batteryPermissionKnown;
     inputs.batteryDischargeIntentAvailable = source.batteryDischargeIntentAvailable;
     inputs.batteryChargeAvailable = source.batteryChargeAvailable;
     inputs.softwareMosLockOnly = source.softwareMosLockOnly;
@@ -2688,7 +2695,6 @@ static void processRS485Tick()
     modeInputs.reserveOn = preparedSettings.reserveOnSocPercent;
     modeInputs.correctionW = offset;
     modeInputs.maximumW = configuredMax;
-    const uint32_t utc = uint32_t(time(nullptr));
     const auto lifecycle = planSettings.snapshot();
     pvForecast.observeClock(utc);
     control::PlanCaptureContext captureContext;
@@ -2763,14 +2769,8 @@ static void processRS485Tick()
         dischargeBudget.candidate.finish(false, futurePlan.reason);
         dischargeBudget.select(dischargeBudget.candidate, nowMs, planContextEpoch);
     }
-    inputs.futureValid = futurePlan.valid;
-    float relativeRawPrice=0;
-    inputs.relativePricePositive=futurePrices.priceAt(utc,1,relativeRawPrice)&&relativeRawPrice>0&&priceFresh&&measuredPrice>0;
-    inputs.futurePvCeilingW=futurePlan.directPvCeilingW;
-    inputs.futurePriceTier=futurePrices.currentPriceTier();
-    inputs.futureBatteryCeilingW = futurePlan.batteryCeilingW;
-    inputs.futureChargeTargetW = futurePlan.chargeTargetW;
-    inputs.futureReason = futurePlan.reason;
+    continuity.update(futurePrices, futurePlan, inputs, utc, nowMs, configuredMax,
+                      measuredInverterW, source.batteryPathAvailable);
     currentDecision = currentControl.update(preparedSettings, inputs,
         limiterSettings.enableController.get(), kRs485MockTransport || rs485settings.enableRS485.get(),
         configuredMax, kRs485MockTransport ? lastMockBaseCommandW : lastIssuedBaseCommandW, nowMs);

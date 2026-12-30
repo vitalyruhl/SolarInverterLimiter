@@ -157,6 +157,9 @@ def _prepare_forecast(raw_periods, observed, daily_totals, generated, timezone, 
     temporary.write_text(json.dumps(ledger, separators=(',', ':'), allow_nan=False))
     temporary.replace(path)
     return {'packets': packets, 'calibration': calibration,
+            'forecast_start': plan['t'],
+            'forecast_w': [None if w is None else round(w * calibration['factor'] / 1000)
+                           for w in plan['p']],
             'known_slots': sum(value is not None for value in plan['p']),
             'snapshot_periods': len(ledger['snapshots']), 'revision': generated,
             'geometry_changed': geometry_changed}
@@ -224,6 +227,7 @@ def shed_forecast_publish():
         'friendly_name': 'Shed PV forecast status', 'factor': calibration['factor'] / 1000,
         'raw_factor': calibration['raw_factor'], 'eligible_days': calibration['count'],
         'calibration_age_days': calibration['age_days'], 'revision': prepared['revision'],
+        'forecast_start': prepared['forecast_start'], 'forecast_w': prepared['forecast_w'],
         'known_slots': prepared['known_slots'], 'snapshot_periods': prepared['snapshot_periods'],
         'native_resolution_minutes': 60, 'wire_quality': 'hourly_disaggregated',
         'period_semantics': 'provider_end_v1',

@@ -5,9 +5,16 @@ limit to a grid-tie inverter over RS485. It follows household demand from MQTT
 meter data, plans battery discharge against electricity prices and PV forecasts,
 and consumes BMS/MPPT telemetry from SolarBatteryTelemetry (SBT).
 
-Current firmware version: **5.11.2** (`VERSION` in `src/main.cpp`).
+Current firmware version: **5.12.0** (`VERSION` in `src/main.cpp`).
 
 ## Recent changes
+
+- **5.12.0**: Automatic control continues through the remaining quarter-hours
+  of a locally calculated plan if battery, Victron or price updates stop.
+  Without battery data it debits measured AC output including conversion losses
+  and credits no forecast charging. A known discharge denial, alarm, depleted
+  reserve, lost meter feedback or nonpositive price still limits output.
+  MQTT replays keep the original timestamps. A restart requires a new plan.
 
 - **5.11.2**: In production and shadow builds, the planner rebuilds after a change of
   1 SOC percentage point or 50 Wh of available energy since its last projection, or when measured
@@ -175,6 +182,11 @@ Optional defaults for WiFi/MQTT can be provided in `src/secret/secrets.h` (see
 `src/secret/secrets.example.h`). The web UI is Settings-only; Live views are
 compiled out (`CM_ENABLE_LIVE_UI=0`), runtime values are published via MQTT.
 
+Before deploying a production build, check the local `OTA_PASSWORD` definition.
+Production startup saves the compiled value when it differs from the stored
+one. It defaults to `SETTINGS_PASSWORD`, which is empty without local settings.
+Keep the private header and built firmware out of Git.
+
 ### Plan settings
 
 The **Plan** page uses seconds for all eight settings. Apply changes the running
@@ -185,7 +197,7 @@ MQTT settings retain their original category and storage keys.
 | --- | ---: | --- | --- |
 | Plan Recalculation Interval | 900 | 60–3600 | Maximum time between eligible economic projections. A slot change or changed planning input can trigger an earlier rebuild. |
 | Plan Stale After | 1200 | 60–86400 | Marks the plan stale from its original generation time. |
-| Maximum Executable Plan Age | 7200 | 600–604800 | Bounds economic use of the current slot. Real-time measurements, reserve and protection still gate output. |
+| Normal Plan Age Before Fallback | 7200 | 600–604800 | After this age the normal hold ends. An eligible local plan can still supply its remaining covered slots in automatic mode. |
 | Plan History Retention | 86400 | 3600–604800 | Bounds history from the original generation time, subject to the active outage retention period. |
 | Price Schedule Freshness | 180 | 60–3600 | Maximum age of a price schedule revision used for fresh planning. |
 | PV Forecast Maximum Age | 0 | 0 or 300–86400 | Limits forecast age from its generation time. Zero uses the source expiry and coverage. |
@@ -193,7 +205,7 @@ MQTT settings retain their original category and storage keys.
 | Plan Publication Interval | 60 | 30–600 | Sets the interval for periodic plan publications. |
 
 The recalculation interval must be at most the stale age, the stale age at
-most the maximum executable age, and the maximum executable age at most the
+most the normal plan age, and the normal plan age at most the
 history age. Raise the upper limit first when increasing dependent settings.
 Lower the lower limit first when reducing them. Bulk Apply and Save process
 each field separately. A rejected field can leave earlier valid changes in
@@ -210,8 +222,9 @@ Normal and shadow builds use the relative-time-tier planner
 cheap / very expensive / additional expensive shares and applies a configurable
 minimum storage net advantage. Forecast prices are valued as
 `raw + abs(raw) * premium / 100`, with the premium selected by slot horizon
-(up to 12 h, up to 24 h, beyond). With the limiter enabled, a nonpositive or
-missing current price stops output in this policy.
+(up to 12 h, up to 24 h, beyond). When the current price is missing, the
+controller uses the price in the covered quarter-hour. A nonpositive price
+or a missing schedule slot stops automatic output with the limiter enabled.
 
 | Setting | Default |
 | --- | --- |
@@ -238,8 +251,8 @@ and stops inverter output when discharge protection requires it; manual MOS
 control remains in SBT and the BMS keeps its own protection. The legacy `mosMan`
 setting is preserved without granting MOS ownership. Fresh actual MOS flags and
 genuine directional alarms govern physical battery capability. Actual discharge
-MOS OFF does not cap the calculated request; charge MOS OFF disables PV storage
-reservation.
+MOS OFF prevents autonomous battery draws. A known discharge denial prevents
+discharge intent. Charge MOS OFF disables PV storage reservation.
 
 The SBT receiver retains last-good values through transient source loss within
 `SBT Data Timeout (s)`; invalid entries normalize to 180. Values become

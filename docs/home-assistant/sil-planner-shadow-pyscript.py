@@ -24,15 +24,48 @@ OBSERVERS={
     'SolarLimiter/Planning/Assessment':'sensor.sil_comparison_production_assessment',
 }
 
+def _price_reference():
+    entry=hass.config_entries.async_get_entry(SOURCE_ENTRY)
+    if entry is None or entry.domain!='epex_spot' or entry.data.get('source')!='Energyforecast.de' or entry.data.get('market_area')!='de':
+        raise ValueError('source_identity')
+    reference=hass.states.get(REFERENCE_ENTITY)
+    if reference is None or reference.state in ('unknown','unavailable') or not reference.attributes.get('data'):
+        return entry,[],'reference_unavailable'
+    source=hass.data.get('epex_spot',{}).get(SOURCE_ENTRY)
+    if source is None or not source.last_update_success:
+        return entry,[],'reference_coordinator'
+    return entry,list(reference.attributes['data']),''
+
+def _price_deferred(entity_id,reason,now,sent=0):
+    """Report an incomplete update without revoking or claiming a new revision."""
+    result={'published_chunks':sent,'reason':reason,'deferred':True,'withdrawMessages':0,'withdrawSent':False}
+    attributes=dict(result)
+    attributes['checkedAt']=now
+    previous=hass.states.get(entity_id)
+    if previous is not None and 'lastPublishedAt' in previous.attributes:
+        attributes['lastPublishedAt']=previous.attributes['lastPublishedAt']
+    state.set(entity_id,value='stale',new_attributes=attributes)
+    return result
+
+def _publish_price_frames(topic,frames):
+    sent=0
+    for payload in frames:
+        try:
+            service.call('mqtt','publish',topic=topic,payload=payload,qos=1,retain=False,blocking=True)
+        except Exception:
+            break
+        sent+=1
+    return sent
+
 @pyscript_executor
-def _production_prepare(reference,options,now):
+def _production_prepare(reference,options,now,identity,reference_error):
     import importlib.util
     spec=importlib.util.spec_from_file_location('sil_production_price_core','/config/pyscript/modules/sil_planner_shadow_core.py')
     core=importlib.util.module_from_spec(spec)
     spec.loader.exec_module(core)
-    return core.with_last_good(
+    return core.price_feed(
         lambda:core.production_from_cache(reference,options,now,'/config/data/sil_planner_shadow/provider-cache.json'),
-        now,'/config/data/sil_planner_shadow/last-good-production.json')
+        now,'/config/data/sil_planner_shadow/last-good-production.json',identity,options,reference_error)
 
 def _held_attributes(prepared):
     """Expose only the fixed reason code of a held snapshot."""
@@ -58,18 +91,14 @@ def sil_production_publish_prices():
     task.unique('sil_production_publish_prices',kill_me=True)
     now=int(datetime.datetime.now(datetime.timezone.utc).timestamp())
     try:
-        entry=hass.config_entries.async_get_entry(SOURCE_ENTRY)
-        if entry is None or entry.domain!='epex_spot' or entry.data.get('source')!='Energyforecast.de' or entry.data.get('market_area')!='de':
-            raise ValueError('source_identity')
-        reference=hass.states.get(REFERENCE_ENTITY)
-        if reference is None or reference.state in ('unknown','unavailable'):
-            raise ValueError('reference_unavailable')
-        source=hass.data.get('epex_spot',{}).get(SOURCE_ENTRY)
-        if source is None or not source.last_update_success:raise ValueError('reference_coordinator')
-        prepared=_production_prepare(list(reference.attributes.get('data',[])),dict(entry.options),now)
+        entry,reference,reference_error=_price_reference()
+        prepared=_production_prepare(reference,dict(entry.options),now,[SOURCE_ENTRY,REFERENCE_ENTITY],reference_error)
+        if prepared.get('deferred'):
+            return _price_deferred('sensor.sil_production_price_input',prepared['deferred'],now)
         _held_attributes(prepared)
-        for payload in prepared['frames']:
-            service.call('mqtt','publish',topic=PRODUCTION_TOPIC,payload=payload,qos=1,retain=False,blocking=True)
+        sent=_publish_price_frames(PRODUCTION_TOPIC,prepared['frames'])
+        if sent!=len(prepared['frames']):
+            return _price_deferred('sensor.sil_production_price_input','publish_failed',now,sent)
         attributes={key:value for key,value in prepared.items() if key!='frames'}
         attributes.update(friendly_name='SIL production raw price input',source='Energyforecast.de / DE-LU',
                           raw_tariff_unchanged=True,lastPublishedAt=now,production_only=True,
@@ -93,14 +122,14 @@ def sil_production_price_tick(**kwargs):
     sil_production_publish_prices()
 
 @pyscript_executor
-def _shadow_prepare(token,reference,options,now):
+def _shadow_prepare(token,reference,options,now,identity,reference_error):
     import importlib.util
     spec=importlib.util.spec_from_file_location('sil_planner_shadow_core','/config/pyscript/modules/sil_planner_shadow_core.py')
     core=importlib.util.module_from_spec(spec)
     spec.loader.exec_module(core)
-    return core.with_last_good(
+    return core.price_feed(
         lambda:core.run(token,reference,options,now,'/config/data/sil_planner_shadow/provider-cache.json'),
-        now,'/config/data/sil_planner_shadow/last-good-test.json')
+        now,'/config/data/sil_planner_shadow/last-good-test.json',identity,options,reference_error)
 
 @pyscript_executor
 def _shadow_cache_evidence(now):
@@ -216,22 +245,17 @@ def sil_shadow_publish_prices():
     task.unique('sil_shadow_publish_prices',kill_me=True)
     now=int(datetime.datetime.now(datetime.timezone.utc).timestamp())
     try:
-        entry=hass.config_entries.async_get_entry(SOURCE_ENTRY)
-        if entry is None or entry.domain!='epex_spot' or entry.data.get('source')!='Energyforecast.de' or entry.data.get('market_area')!='de':
-            raise ValueError('source_identity')
-        reference=hass.states.get(REFERENCE_ENTITY)
-        if reference is None or reference.state in ('unknown','unavailable'):
-            raise ValueError('reference_unavailable')
-        source=hass.data.get('epex_spot',{}).get(SOURCE_ENTRY)
-        if source is None or not source.last_update_success:
-            raise ValueError('reference_coordinator')
-        prepared=_shadow_prepare(entry.data['token'],list(reference.attributes.get('data',[])),dict(entry.options),now)
+        entry,reference,reference_error=_price_reference()
+        prepared=_shadow_prepare(entry.data['token'],reference,dict(entry.options),now,[SOURCE_ENTRY,REFERENCE_ENTITY],reference_error)
+        if prepared.get('deferred'):
+            return _price_deferred('sensor.sil_shadow_price_input',prepared['deferred'],now)
         held_error=_held_attributes(prepared)
         parts=held_error.split(':')
         if prepared.get('held') and len(parts)==4 and parts[0]=='tariff_alignment_mismatch':
             prepared['firstMismatch']={'startUTC':int(parts[1]),'haTariff':float(parts[2]),'providerTariff':float(parts[3])}
-        for payload in prepared['frames']:
-            service.call('mqtt','publish',topic=TEST_TOPIC,payload=payload,qos=1,retain=False,blocking=True)
+        sent=_publish_price_frames(TEST_TOPIC,prepared['frames'])
+        if sent!=len(prepared['frames']):
+            return _price_deferred('sensor.sil_shadow_price_input','publish_failed',now,sent)
         attributes={key:value for key,value in prepared.items() if key!='frames'}
         attributes.update({'friendly_name':'SIL shadow raw price input','source':'Energyforecast.de / DE-LU',
             'origin_codes':'0 unknown / 1 market / 2 forecast','raw_tariff_unchanged':True,
@@ -261,13 +285,6 @@ def sil_shadow_publish_prices():
 @time_trigger('startup','period(now + 20 sec, 1 min)')
 def sil_shadow_tick(**kwargs):
     now=int(datetime.datetime.now(datetime.timezone.utc).timestamp())
-    source=hass.states.get('sensor.sil_shadow_price_input')
-    if source is not None and source.state=='ready' and now-source.attributes.get('lastPublishedAt',0)>180:
-        withdrawal=_shadow_withdraw(now)
-        attributes=dict(source.attributes)
-        attributes.update(withdrawal)
-        attributes['reason']='adapter_heartbeat_expired'
-        state.set('sensor.sil_shadow_price_input',value='stale',new_attributes=attributes)
     for topic,entity_id in OBSERVERS.items():
         entity=hass.states.get(entity_id)
         if entity is None:
