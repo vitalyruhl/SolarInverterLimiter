@@ -146,6 +146,7 @@ public:
   }
   // SIL only observes MOS state; it never authorizes a BMS control command.
   bool commandsLocked() const { return true; }
+  bool dischargeDenied() const { return permissionsKnown_ && !requestedDischarge_; }
   bool fresh(unsigned source, uint32_t now) const {
     if (source > 1)
       return false;

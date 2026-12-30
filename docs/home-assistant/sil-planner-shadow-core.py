@@ -12,6 +12,12 @@ REQUEST_INTERVAL=3600
 MAX_SOURCE_AGE=4500
 # Last aligned prices stay valid this long when fresh data is missing or mismatched.
 HOLD_MAX_AGE=3*3600
+# Only availability and asynchronous refresh gaps can reuse an aligned tariff.
+TRANSIENT_INPUTS={
+    'reference_unavailable','reference_coordinator','tariff_alignment_missing','tariff_alignment_mismatch',
+    'provider_cache_unavailable','provider_cache_expired','provider_retry_limited','provider_request_failed',
+    'provider_request_superseded','provider_gap','provider_coverage','provider_rows',
+}
 
 @contextmanager
 def cache_guard(path):
@@ -112,8 +118,10 @@ def held_snapshot(last,now,max_age=HOLD_MAX_AGE):
     if not isinstance(last,dict) or any(type(last.get(key)) is not int for key in ('r','t')):
         raise ValueError('hold_unavailable')
     prices=last.get('p');origins=last.get('o')
-    if (not isinstance(prices,list) or not isinstance(origins,list) or len(prices)!=len(origins)
-        or any(type(value) is not int for value in prices+origins)):raise ValueError('hold_unavailable')
+    if (not isinstance(prices,list) or not isinstance(origins,list) or not 2<=len(prices)<=288
+        or len(prices)!=len(origins) or last['t']!=last['r']//900*900
+        or any(type(value) is not int or not -2000000<=value<=10000000 for value in prices)
+        or any(type(value) is not int or value not in (0,1,2) for value in origins)):raise ValueError('hold_unavailable')
     age=int(now)-last['r']
     if not 0<=age<=max_age:raise ValueError('hold_expired')
     start=int(now)//900*900
@@ -124,22 +132,55 @@ def held_snapshot(last,now,max_age=HOLD_MAX_AGE):
     out.update(held=True,heldSince=last['r'],heldAgeS=age)
     return out
 
-def with_last_good(produce,now,path,max_age=HOLD_MAX_AGE):
-    """Persist each aligned snapshot; on failure keep the last one for at most max_age seconds."""
+def with_last_good(produce,now,path,max_age=HOLD_MAX_AGE,*,context=None):
+    """Keep the original alignment time across transient input losses."""
     path=Path(path)
     try:
         prepared=produce()
     except ValueError as error:
+        if str(error).split(':')[0] not in TRANSIENT_INPUTS:raise
         try:
-            held=held_snapshot(json.loads(path.read_text(encoding='utf-8')),now,max_age)
+            last=json.loads(path.read_text(encoding='utf-8'))
         except (OSError,ValueError,TypeError):
+            raise error from None
+        if context is not None:
+            # Legacy snapshots cannot prove their source or tariff until the next alignment.
+            if not isinstance(last,dict) or 'context' not in last:raise error from None
+            if last['context']!=context:raise ValueError('source_context_changed') from None
+        try:
+            held=held_snapshot(last,now,max_age)
+        except ValueError:
             raise error from None
         held['heldError']=str(error)
         return held
     path.parent.mkdir(parents=True,exist_ok=True)
-    _persist_cache(path,{key:prepared[key] for key in ('r','t','p','o')})
+    last={key:prepared[key] for key in ('r','t','p','o')}
+    if context is not None:last['context']=context
+    _persist_cache(path,last)
     prepared['held']=False
     return prepared
+
+def price_feed(produce,now,path,identity,options,reference_error):
+    """Bind the hold to the selected source and numeric tariff settings only."""
+    if options.get('duration')!=15:raise ValueError('provider_resolution')
+    try:
+        context={key:number(options.get(key)) for key in ('absolute_surcharge','percentage_surcharge','tax')}
+    except ValueError:
+        raise ValueError('tariff_configuration') from None
+    context['identity']=identity
+    def aligned():
+        if reference_error:raise ValueError(reference_error)
+        try:
+            return produce()
+        except (OSError,json.JSONDecodeError):
+            raise ValueError('provider_cache_unavailable') from None
+    try:
+        return with_last_good(aligned,now,path,context=context)
+    except ValueError as error:
+        reason=str(error).split(':')[0]
+        if reason not in TRANSIENT_INPUTS:raise
+        # No eligible hold. Let the controller expire its own previously accepted input.
+        return {'deferred':reason}
 
 def fetch_provider(token):
     query=urlencode({'token':token,'fixed_cost_cent':0,'vat':0,
@@ -290,21 +331,30 @@ def pv_snapshot(packets,now):
             'expiresAt':first['e'],'calibrationFactor':first['f']/1000}
 
 
-def charge_snapshot(plan,now,pv_revision,price_context=None):
-    """Accept only fresh valid DC intent bound to the same published PV snapshot."""
+def charge_snapshot(plan,now,pv_revision,price_context=None,plan_status=None):
+    """Bind diagnostic intent to its controller generation and the shared PV snapshot."""
     if any(type(plan.get(key)) is not int for key in ('v','g','r','pv','t','d','n')):return None
     if not isinstance(plan.get('w'),list):return None
-    if (plan.get('v')!=1 or plan.get('valid') is not True or not -120<=now-plan.get('g',0)<=180
+    if (plan.get('v')!=1 or plan.get('valid') is not True or plan['g']>now+120
         or plan.get('pv')!=pv_revision or plan.get('d')!=900 or plan.get('n')!=len(plan.get('w',[]))):return None
     context=price_context or {}
-    if (context.get('valid') is not True or type(context.get('g')) is not int
-        or not -120<=now-context['g']<=180
+    if (context.get('valid') is not True or type(context.get('g')) is not int or context['g']>now+120
         or any(type(context.get(key)) is not int or context[key]!=plan[key] for key in ('r','pv','t','d','n'))):return None
+    retained=False
+    if plan_status is not None and ('chargeG' in plan_status or 'dischargeG' in plan_status):
+        received=plan_status.get('received_at')
+        if (plan_status.get('diagnosticPlansAvailable') is not True or type(received) is not int
+            or not 0<=now-received<=180 or plan_status.get('chargeG')!=plan['g']
+            or plan_status.get('dischargeG')!=context['g']):return None
+        retained=plan_status.get('diagnosticPlansRetained') is True
+    elif now-plan['g']>180 or now-context['g']>180:
+        return None
+    if not plan['t']<=now<plan['t']+plan['n']*plan['d']:return None
     return {'start':plan['t'],'duration':900,'values':plan['w'],'generatedAt':plan['g'],
-            'priceRevision':plan['r'],'pvRevision':plan['pv']}
+            'priceRevision':plan['r'],'pvRevision':plan['pv'],'retained':retained}
 
 
-def future_energy(packets,production,test,now,production_context=None,test_context=None):
+def future_energy(packets,production,test,now,production_context=None,test_context=None,production_status=None,test_status=None):
     """Use a single common now-to-36h window for shared PV and both DC intents."""
     result={'start':now,'end':now+36*3600,'unit':'kWh DC','planned_not_measured':True}
     try:pv=pv_snapshot(packets,now)
@@ -313,10 +363,11 @@ def future_energy(packets,production,test,now,production_context=None,test_conte
     result.update(status='ready',pvRevision=pv['revision'],pvGeneratedAt=pv['generatedAt'],
                   pvExpiresAt=pv['expiresAt'],calibrationFactor=pv['calibrationFactor'])
     result['pv']=integrate_future(pv['start'],900,pv['values'],now,result['end'])
-    for name,plan,context in [('production',production,production_context),('test',test,test_context)]:
-        selected=charge_snapshot(plan,now,pv['revision'],context)
+    for name,plan,context,status in [('production',production,production_context,production_status),('test',test,test_context,test_status)]:
+        selected=charge_snapshot(plan,now,pv['revision'],context,status)
         result[name]=integrate_future(selected['start'],900,selected['values'],now,result['end']) if selected else None
         if selected:
-            result[name].update({key:selected[key] for key in ('generatedAt','priceRevision','pvRevision')})
-        result[name+'Reason']='current_own_price_and_shared_pv_cohort' if selected else 'invalid_stale_or_unbound_own_price_pv_cohort'
+            result[name].update({key:selected[key] for key in ('generatedAt','priceRevision','pvRevision','retained')})
+            result[name+'Reason']='held_own_price_and_shared_pv_cohort' if selected['retained'] else 'current_own_price_and_shared_pv_cohort'
+        else:result[name+'Reason']='invalid_stale_or_unbound_own_price_pv_cohort'
     return result

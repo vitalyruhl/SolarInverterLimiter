@@ -26,10 +26,37 @@ the `<...>` placeholders with local values.
 | `dashboard-overview-power.yaml` | `.storage/lovelace.lovelace`, view `preise` | Overview Power view |
 | `dashboard-power-home.yaml` | `.storage/lovelace.dashboard_power`, view 0 | Power dashboard Home view |
 
-The "PV-Prognose" series of the 36 h chart draws the live `ChargePlan`
-projection from now on. For the past part of the window it reads the recorder
-history of `sensor.solarlimiter_charge_plan` and shows, per 15-minute slot, the
-last recorded forecast for that slot. Gaps in the recorder stay empty.
+The "PV-Prognose" series on Home and Power uses `sensor.shed_pv_forecast_status`
+independently of the battery and charge plan. Deploy `shed_forecast.py` first.
+Its `forecast_w` array starts at `forecast_start` (UTC seconds) and contains
+15-minute offers with the calibration factor applied once. With no calibration
+the factor is one. Missing slots stay empty and an explicit zero remains 0 W.
+Each published quarter hour is shown until its original end, even during
+publisher silence. After one hour the status card shows the last publication
+time. Recorded snapshots also cover elapsed slots during gaps between updates.
+SiL keeps a complete received forecast in memory for its original coverage
+(up to 36 hours). A restart requires a new complete delivery. No interval is
+extended or shifted. Charge and discharge curves require their own valid plans.
+
+Both Overview charts keep the last valid battery and storage projections
+through their original quarter hours, up to 36 hours. They use the MQTT
+attributes even during an outage. If an unavailable entity loses its attributes
+on restart, the chart checks that entity's recorder history. A newer invalid
+or expired plan supersedes older records. The current discharge helper uses
+the covered slot directly from the MQTT attributes and needs no recorder.
+Missing data stays unavailable. An explicit zero remains 0 W.
+
+Update the existing **SIL Current Discharge Plan** helper's availability and
+state templates together with both Overview views. Apply the two plan sensor
+definitions from `mqtt-discovery.json` without `expire_after`. The status card
+uses the controller's planning state to distinguish a displayed plan from a
+confirmed active or held plan. After 180 seconds without a current status
+it stops confirming execution. This status timeout leaves the curves intact.
+
+Both Overview charts use a fixed 0–2040 W scale for PV forecast and PV held
+for storage (1840 Wp installed plus 200 W), a separate 0–1000 W scale for
+battery discharge, and an automatic scale for both price series. These limits
+affect the display only. Revisit the PV scale if the array rating changes.
 
 Background documents: `shed-migration.md` (PV forecast pipeline),
 `sil-planner-shadow-readme.md` (price adapter and comparison entities),
@@ -67,6 +94,7 @@ duplicates with a `_2` suffix.
 
 ```powershell
 python docs/home-assistant/test_shed_forecast_core.py
+node docs/home-assistant/test_pv_display.js
 python docs/home-assistant/test_victron_display.py
 python test/host/ha_forecast_integrals_test.py
 ```

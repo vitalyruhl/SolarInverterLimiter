@@ -5,7 +5,8 @@ import unittest
 import ast
 import sys
 import json
-import tempfile
+from contextlib import contextmanager
+from uuid import uuid4
 from unittest.mock import patch
 from types import SimpleNamespace
 from datetime import datetime
@@ -14,6 +15,18 @@ from zoneinfo import ZoneInfo
 sys.dont_write_bytecode=True
 spec=importlib.util.spec_from_file_location('core',Path(__file__).resolve().parents[2]/'docs'/'home-assistant'/'sil-planner-shadow-core.py')
 core=importlib.util.module_from_spec(spec);spec.loader.exec_module(core)
+
+def make_fixture_directory():
+    root=Path(__file__).resolve().parents[2]/'.Temp'/'test'
+    root.mkdir(parents=True,exist_ok=True)
+    directory=root/('ha-forecast-'+uuid4().hex)
+    directory.mkdir()
+    return directory
+
+@contextmanager
+def fixture_directory():
+    # The unique workspace is retained as test evidence; unrelated data is never removed.
+    yield make_fixture_directory()
 
 class IntegralTests(unittest.TestCase):
     def test_partial_edges_and_energy(self):
@@ -66,6 +79,18 @@ class IntegralTests(unittest.TestCase):
         self.assertIsNone(result['test'])
         self.assertAlmostEqual(result['pv']['kwh'],2*result['production']['kwh'],places=6)
 
+    def test_live_generation_binding_after_reconnect(self):
+        plan={'v':1,'valid':True,'g':1000,'r':123,'pv':900,'t':900,'d':900,'n':2,'w':[1000,0]}
+        status={'chargeG':1000,'dischargeG':1000,'diagnosticPlansAvailable':True,
+                'received_at':1300,'diagnosticPlansRetained':True}
+        held=core.charge_snapshot(plan,1300,900,plan,status)
+        self.assertEqual((held['generatedAt'],held['retained']),(1000,True))
+        for bad in (dict(status,received_at=1119),dict(status,chargeG=0),dict(status,dischargeG=999),
+                    dict(status,diagnosticPlansAvailable=False)):
+            self.assertIsNone(core.charge_snapshot(plan,1300,900,plan,bad))
+        self.assertIsNone(core.charge_snapshot(plan,1300,900,dict(plan,r=321),status))
+        self.assertIsNone(core.charge_snapshot(plan,2700,900,plan,dict(status,received_at=2700)))
+
     def test_whole_day_is_only_claimed_with_complete_coverage(self):
         zone=ZoneInfo('Europe/Berlin')
         start=int(datetime(2026,11,7,tzinfo=zone).timestamp())
@@ -104,7 +129,7 @@ class EnergyLifecycleTests(unittest.TestCase):
             'task':SimpleNamespace(unique=lambda *args,**kwargs:None),
             'hass':SimpleNamespace(states=SimpleNamespace(get=store.get)),
             'state':SimpleNamespace(set=lambda entity_id,**kwargs:result.append(kwargs)),
-            '_shadow_energy_snapshot':lambda prod,test,pc,tc,t:core.future_energy([packet],prod,test,t,pc,tc)}
+            '_shadow_energy_snapshot':lambda prod,test,pc,tc,t,ps,ts:core.future_energy([packet],prod,test,t,pc,tc,ps,ts)}
         exec(compile(ast.fix_missing_locations(ast.Module(body=[tick],type_ignores=[])),'energy_tick','exec'),ns)
         ns['sil_shadow_energy_tick']()
         return result[0]['new_attributes']
@@ -120,7 +145,7 @@ class EnergyLifecycleTests(unittest.TestCase):
 
 class ProductionCacheTests(unittest.TestCase):
     def test_production_reader_never_fetches_or_changes_request_gate(self):
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path=Path(directory)/'cache.json'
             cache={'response':{},'fetched_at':1000,'next_request_at':4600,'refresh_failed':False}
             path.write_text(json.dumps(cache));before=path.read_bytes()
@@ -131,7 +156,7 @@ class ProductionCacheTests(unittest.TestCase):
             self.assertEqual(path.read_bytes(),before)
 
     def test_production_reader_rejects_expired_and_failed_cache(self):
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path=Path(directory)/'cache.json'
             with self.assertRaises(ValueError):core.production_from_cache([],{},5501,path)
             for cache in ({'response':{},'fetched_at':1000},{'response':{},'fetched_at':5500,'refresh_failed':True},
@@ -140,7 +165,7 @@ class ProductionCacheTests(unittest.TestCase):
                 with self.assertRaises(ValueError):core.production_from_cache([],{},5501,path)
 
     def test_production_reader_keeps_exact_tariff_alignment_requirement(self):
-        with tempfile.TemporaryDirectory() as directory:
+        with fixture_directory() as directory:
             path=Path(directory)/'cache.json'
             path.write_text(json.dumps({'response':{},'fetched_at':1000,'next_request_at':4600}))
             with patch.object(core,'prepare',side_effect=ValueError('tariff_alignment_mismatch')):
@@ -148,32 +173,42 @@ class ProductionCacheTests(unittest.TestCase):
                     core.production_from_cache([],{},1100,path)
 
 class ProductionLifecycleTests(unittest.TestCase):
-    def namespace(self,blocked=False,overlap=False):
+    def namespace(self,blocked=False,overlap=False,directory=None):
+        # [MOCKED!] No HA, MQTT, provider requests or production files.
         root=Path(__file__).resolve().parents[2]
-        tree=ast.parse((root/'docs/home-assistant/sil-planner-shadow-pyscript.py').read_text(encoding='utf-8'))
-        functions=[node for node in tree.body if isinstance(node,ast.FunctionDef) and node.name in ('_production_withdraw','_held_attributes','sil_production_publish_prices','_shadow_withdraw','sil_shadow_publish_prices')]
+        script=(root/'docs/home-assistant/sil-planner-shadow-pyscript.py').read_text(encoding='utf-8')
+        names=['_production_withdraw','_held_attributes','sil_production_publish_prices','_shadow_display_status',
+               '_shadow_withdraw','sil_shadow_publish_prices','_price_reference','_price_deferred','_publish_price_frames']
+        if directory is not None:
+            script=script.replace('/config/pyscript/modules/sil_planner_shadow_core.py',Path(core.__file__).as_posix())
+            script=script.replace('/config/data/sil_planner_shadow/',directory.as_posix()+'/')
+            names.extend(['_production_prepare','_shadow_prepare','sil_shadow_tick','_refresh_shadow_display'])
+        tree=ast.parse(script)
+        functions=[node for node in tree.body if isinstance(node,ast.FunctionDef) and node.name in names]
         for node in functions:node.decorator_list=[]
         now=1793997000;calls=[]
         entity=lambda value,attributes:SimpleNamespace(state=value,attributes=attributes)
         store={'sensor.sil_shadow_price_input':entity('blocked',{}),'sensor.sil_shadow_config':entity('invalid',{}),
                'sensor.sil_shadow_assessment':entity('unavailable',{})}
         def prepared(*args):
-            if blocked:raise ValueError('provider_cache_expired')
+            if blocked:raise ValueError('provider_resolution')
             return {'frames':['origin-aware raw v2'],'n':288,'r':now,'providerAgeS':20,'originMarket':1,'originForecast':287,'originUnknown':0}
-        entry=SimpleNamespace(domain='epex_spot',data={'source':'Energyforecast.de','market_area':'de','token':'synthetic_token'},options={})
+        entry=SimpleNamespace(domain='epex_spot',data={'source':'Energyforecast.de','market_area':'de','token':'synthetic_token'},
+                              options={'duration':15,'absolute_surcharge':0,'percentage_surcharge':0,'tax':0})
         def unique(name,**kwargs):
             self.assertTrue(kwargs.get('kill_me'))
             if overlap:raise RuntimeError('Overlapping invocation cancelled')
         ns={'datetime':SimpleNamespace(datetime=SimpleNamespace(now=lambda zone:SimpleNamespace(timestamp=lambda:now)),timezone=SimpleNamespace(utc=None)),
-            'json':json,'task':SimpleNamespace(unique=unique),
+            'json':json,'task':SimpleNamespace(unique=unique),'OBSERVERS':{},
             'SOURCE_ENTRY':'synthetic_entry','REFERENCE_ENTITY':'synthetic_reference',
             'PRODUCTION_TOPIC':'SolarLimiter/Input/PriceSchedule','TEST_TOPIC':'SolarLimiterTest/Input/PriceSchedule',
             'hass':SimpleNamespace(config_entries=SimpleNamespace(async_get_entry=lambda _:entry),
-                states=SimpleNamespace(get=lambda entity_id:entity('ready',{'data':[]}) if entity_id=='synthetic_reference' else store.get(entity_id)),
+                states=SimpleNamespace(get=store.get),
                 data={'epex_spot':{'synthetic_entry':SimpleNamespace(last_update_success=True)}}),
             'state':SimpleNamespace(set=lambda entity_id,value,new_attributes:store.update({entity_id:entity(value,new_attributes)})),
             'service':SimpleNamespace(call=lambda *args,**kwargs:calls.append(kwargs)),
             '_production_prepare':prepared,'_shadow_prepare':prepared,'_shadow_cache_evidence':lambda now:{}}
+        store['synthetic_reference']=entity('ready',{'data':[]})
         exec(compile(ast.fix_missing_locations(ast.Module(body=functions,type_ignores=[])),'production_lifecycle','exec'),ns)
         return ns,store,calls
 
@@ -187,7 +222,7 @@ class ProductionLifecycleTests(unittest.TestCase):
         self.assertFalse(calls[0]['retain'])
         self.assertEqual(calls[0]['payload'],'origin-aware raw v2')
 
-    def test_production_expiry_withdraws_only_production(self):
+    def test_production_resolution_failure_withdraws_only_production(self):
         ns,store,calls=self.namespace(blocked=True)
         original=store['sensor.sil_shadow_price_input']
         result=ns['sil_production_publish_prices']()
@@ -208,6 +243,18 @@ class ProductionLifecycleTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):ns['sil_production_publish_prices']()
         self.assertEqual(calls,[])
 
+    def test_partial_publish_never_follows_up_with_a_withdrawal(self):
+        ns,store,calls=self.namespace()
+        ns['_production_prepare']=lambda *args:{'frames':['first','next']}
+        def partial(*args,**kwargs):
+            calls.append(kwargs['payload'])
+            if len(calls)==2:raise OSError()
+        ns['service'].call=partial
+        result=ns['sil_production_publish_prices']()
+        self.assertEqual((result['published_chunks'],result['reason'],result['withdrawSent']),(1,'publish_failed',False))
+        self.assertEqual(calls,['first','next'])
+        self.assertEqual(store['sensor.sil_production_price_input'].state,'stale')
+
     def test_existing_cache_maintenance_path_ignores_test_device_health(self):
         ns,store,calls=self.namespace()
         result=ns['sil_shadow_publish_prices']()
@@ -215,10 +262,118 @@ class ProductionLifecycleTests(unittest.TestCase):
         self.assertEqual(store['sensor.sil_shadow_price_input'].state,'ready')
         self.assertEqual(calls[0]['topic'],'SolarLimiterTest/Input/PriceSchedule')
 
+class PriceOutageTests(unittest.TestCase):
+    def setUp(self):
+        # [MOCKED!] Run the real executor bodies against separate synthetic files.
+        self.directory=make_fixture_directory()
+        self.ns,self.store,self.calls=ProductionLifecycleTests().namespace(directory=self.directory)
+        self.now=1793997000
+        self.ns['datetime'].datetime.now=lambda zone:SimpleNamespace(timestamp=lambda:self.now)
+        self.source=self.ns['hass'].data['epex_spot']['synthetic_entry']
+        self.entry=self.ns['hass'].config_entries.async_get_entry('synthetic_entry')
+        self.reference=self.store['synthetic_reference']
+        self.publish=self.ns['sil_production_publish_prices']
+        self.sensor='sensor.sil_production_price_input'
+        self.cache=self.directory/'provider-cache.json'
+        self.hold=self.directory/'last-good-production.json'
+        network=patch('urllib.request.urlopen',side_effect=AssertionError('No network'))
+        self.http=network.start()
+        self.addCleanup(network.stop)
+        self.addCleanup(self.http.assert_not_called)
+        self.align()
+
+    def align(self):
+        rows=[];reference=[]
+        for index in range(24):
+            slot=self.now//900*900+index*900
+            start,end=[core.dt.datetime.fromtimestamp(t,core.dt.timezone.utc).isoformat() for t in (slot,slot+900)]
+            rows.append({'start':start,'end':end,'price':index/100,'price_origin':'market'})
+            reference.append({'start_time':start,'end_time':end,'price_per_kwh':index/100})
+        self.reference.attributes['data']=reference
+        self.cache.write_text(json.dumps({'response':{'forecast':{'data':rows}},'fetched_at':self.now,
+                                          'next_request_at':self.now+3600,'refresh_failed':False}))
+        self.assertFalse(self.publish()['held'])
+        self.calls.clear()
+
+    def test_reference_loss_holds_only_original_covered_slots_until_fresh_alignment(self):
+        original=self.hold.read_bytes()
+        self.now+=2*3600
+        self.reference.state='unavailable'
+        self.assertTrue(self.publish()['held'])
+        self.assertEqual(self.store[self.sensor].attributes['heldReason'],'reference_unavailable')
+        self.assertEqual(json.loads(self.calls[0]['payload'])['p'][0],80000)
+        self.reference.state='ready'
+        self.source.last_update_success=False
+        self.now+=3600
+        self.assertTrue(self.publish()['held'])
+        attrs=self.store[self.sensor].attributes
+        self.assertEqual((attrs['heldReason'],attrs['heldAgeS']),('reference_coordinator',10800))
+        self.assertEqual(self.hold.read_bytes(),original)
+        self.calls.clear()
+        self.now+=1
+        result=self.publish()
+        self.assertFalse(result['withdrawSent'])
+        self.assertEqual((self.store[self.sensor].state,result['published_chunks'],self.calls),('stale',0,[]))
+        self.source.last_update_success=True
+        self.align()
+        self.assertNotEqual(self.hold.read_bytes(),original)
+
+    def test_expired_provider_and_legacy_unbound_hold_do_not_revoke_sil_input(self):
+        legacy=json.loads(self.hold.read_text())
+        self.hold.write_text(json.dumps({key:legacy[key] for key in ('r','t','p','o')}))
+        self.now+=core.MAX_SOURCE_AGE+1
+        result=self.publish()
+        self.assertEqual((result['reason'],result['withdrawMessages'],self.calls),('provider_cache_expired',0,[]))
+        self.assertEqual(self.store[self.sensor].state,'stale')
+
+    def test_failed_refresh_then_insufficient_coverage_never_refreshes_hold_age(self):
+        self.now+=900
+        self.cache.write_text(json.dumps({'refresh_failed':True}))
+        self.assertTrue(self.publish()['held'])
+        self.assertEqual(self.store[self.sensor].attributes['heldReason'],'provider_cache_unavailable')
+        self.calls.clear()
+        short=json.loads(self.hold.read_text())
+        short.update(p=short['p'][:2],o=short['o'][:2])
+        self.hold.write_text(json.dumps(short))
+        self.assertTrue(self.publish()['deferred'])
+        self.assertEqual(self.calls,[])
+        self.assertNotIn('r',self.store[self.sensor].attributes)
+
+    def test_source_or_tariff_change_never_reuses_old_prices(self):
+        self.reference.state='unknown'
+        self.entry.options['tax']=1
+        self.assertTrue(self.publish()['withdrawSent'])
+        self.entry.data['market_area']='other'
+        self.assertTrue(self.publish()['withdrawSent'])
+        self.assertEqual([json.loads(call['payload'])['n'] for call in self.calls],[0,0])
+
+    def test_broken_resolution_domain_and_reference_change_are_hard_failures(self):
+        self.entry.options['duration']=60
+        self.assertEqual(self.publish()['reason'],'provider_resolution')
+        self.entry.options['duration']=15
+        self.ns['REFERENCE_ENTITY']='different_reference'
+        self.assertEqual(self.publish()['reason'],'source_context_changed')
+        self.entry.domain='other'
+        self.assertEqual(self.publish()['reason'],'source_identity')
+        self.assertEqual([json.loads(call['payload'])['n'] for call in self.calls],[0,0,0])
+
+    def test_shadow_resume_never_sends_withdrawal_before_hold_or_when_no_hold(self):
+        self.ns['sil_shadow_publish_prices']()
+        self.calls.clear()
+        self.now+=600
+        self.source.last_update_success=False
+        self.ns['sil_shadow_tick']()
+        self.assertEqual([json.loads(call['payload'])['n'] for call in self.calls],[24])
+        self.assertEqual(self.calls[0]['topic'],'SolarLimiterTest/Input/PriceSchedule')
+        self.calls.clear()
+        self.now+=core.HOLD_MAX_AGE
+        self.ns['sil_shadow_tick']()
+        self.assertEqual(self.calls,[])
+        self.assertEqual(self.store['sensor.sil_shadow_price_input'].state,'stale')
+
 class LastGoodHoldTests(unittest.TestCase):
     def setUp(self):
-        directory=tempfile.TemporaryDirectory();self.addCleanup(directory.cleanup)
-        self.path=Path(directory.name)/'last-good.json'
+        self.path=make_fixture_directory()/'last-good.json'
         self.start=1793997000
         self.good=lambda:core._snapshot(list(range(200)),[1]*200,self.start,self.start+10)
 
@@ -266,6 +421,18 @@ class LastGoodHoldTests(unittest.TestCase):
         self.assertEqual(json.loads(calls[0]['payload'])['n'],2)
 
 class ShadowInputBindingTests(unittest.TestCase):
+    def test_display_status_handles_out_of_order_frames_and_restart(self):
+        ns,_,_=ProductionLifecycleTests().namespace()
+        display=ns['_shadow_display_status']
+        frame={'valid':True,'g':1000}
+        state=SimpleNamespace(state='ready',attributes={'dischargeG':1000,'received_at':1300,'diagnosticPlansRetained':True})
+        self.assertEqual(display(frame,'dischargeG',state,1300),'held')
+        self.assertEqual(display(frame,'dischargeG',state,1481),'stale')
+        self.assertEqual(display(dict(frame,g=1001),'dischargeG',state,1300),'unavailable')
+        state.attributes['dischargeG']=0
+        self.assertEqual(display(frame,'dischargeG',state,1300),'unavailable')
+        self.assertIsNone(display(frame,'dischargeG',None,1300))
+
     def matches(self,revision,attributes,now=1793997060,state='ready'):
         root=Path(__file__).resolve().parents[2]
         tree=ast.parse((root/'docs/home-assistant/sil-planner-shadow-pyscript.py').read_text(encoding='utf-8'))

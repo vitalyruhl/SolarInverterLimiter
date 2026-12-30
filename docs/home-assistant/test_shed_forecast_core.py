@@ -53,6 +53,7 @@ class ForecastTests(unittest.TestCase):
             runtime_data=SimpleNamespace(last_update_success=True,
                 data=SimpleNamespace(wh_period={})))
         prepare = Mock(return_value={'packets': ['{}'], 'known_slots': 12, 'revision': 123,
+            'forecast_start': 0, 'forecast_w': [0, None, 31],
             'snapshot_periods': 24, 'geometry_changed': True,
             'calibration': {'quality': 'uncalibrated', 'factor': 1000, 'raw_factor': None,
                             'count': 0, 'age_days': 65535}})
@@ -65,6 +66,10 @@ class ForecastTests(unittest.TestCase):
         self.assertEqual(publish()['known_slots'], 12)
         self.assertEqual(prepare.call_args.args[-1], geometry)
         self.assertEqual(status.set.call_args.kwargs['new_attributes']['geometry'], geometry)
+        # [MOCKED!] No BMS or charger states exist in this HA fixture.
+        attributes = status.set.call_args.kwargs['new_attributes']
+        self.assertEqual(attributes['forecast_start'], 0)
+        self.assertEqual(attributes['forecast_w'], [0, None, 31])
 
     def test_hourly_energy_is_conserved_without_filling_missing_night(self):
         now = int(dt.datetime(2026, 10, 21, 6, 0, tzinfo=dt.timezone.utc).timestamp())

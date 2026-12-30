@@ -5,10 +5,35 @@ limit to a grid-tie inverter over RS485. It follows household demand from MQTT
 meter data, plans battery discharge against electricity prices and PV forecasts,
 and consumes BMS/MPPT telemetry from SolarBatteryTelemetry (SBT).
 
-Current firmware version: **5.9.6** (`VERSION` in `src/main.cpp`).
+Current firmware version: **5.12.0** (`VERSION` in `src/main.cpp`).
 
 ## Recent changes
 
+- **5.12.0**: Automatic control continues through the remaining quarter-hours
+  of a locally calculated plan if battery, Victron or price updates stop.
+  Without battery data it debits measured AC output including conversion losses
+  and credits no forecast charging. A known discharge denial, alarm, depleted
+  reserve, lost meter feedback or nonpositive price still limits output.
+  MQTT replays keep the original timestamps. A restart requires a new plan.
+
+- **5.11.2**: In production and shadow builds, the planner rebuilds after a change of
+  1 SOC percentage point or 50 Wh of available energy since its last projection, or when measured
+  PV stays at least 100 W above or below the forecast for 60 seconds. These
+  triggers share a minimum interval of 60 seconds between projections.
+
+- **5.11.0**: The Plan settings page sets the maximum age of an executable
+  economic plan (7200 seconds by default). Automatic control can use a covered
+  slot after the price schedule becomes stale while current measurements and
+  protection gates qualify. MQTT replays keep the original generation time.
+  The optional PV forecast age limit preserves the producer's earlier expiry.
+
+- **5.10.0**: With `Limiter Enabled` off, request the configured MAX on every
+  RS485 control tick independently of the operating mode and MQTT planning
+  inputs, subject to the documented stop and hardware-fault gates. Local serial
+  write acceptance is reported separately from inverter confirmation. Economic
+  planning and its diagnostic recommendation remain available in manual modes
+  when the required planning inputs are valid. Grid, inverter and price input
+  freshness uses 64-bit monotonic uptime, including across the `millis()` wrap.
 - **5.9.6**: Builds against the released ConfigurationsManager 4.12.0 from the
   PlatformIO registry instead of the local test packages; all profiles,
   including `testesp_mqtt_drop_oldest`, now use the registry package.
@@ -33,7 +58,7 @@ Current firmware version: **5.9.6** (`VERSION` in `src/main.cpp`).
   TCP backpressure, so the bounded TX queue does not overflow and drop the
   session during WiFi stalls. Healthy links are not delayed.
 - **5.9.0**: Forecast prices use horizon-based premiums: up to 12 h, 12-24 h and
-  beyond 24 h (defaults 3 / 8 / 10%, keys `pred12Pct`, `pred24Pct`, `predPct`).
+beyond 24 h (defaults 3 / 8 / 10%, keys `pred12Pct`, `pred24Pct`, `predPct`).
 - **5.8.3**: `Output Correction Offset (W)` biases household demand before the
   PID or manual-mode calculation instead of the final command (see
   [Control behavior](#control-behavior)).
@@ -112,6 +137,13 @@ disable MQTT if fixture isolation is incomplete. `planner_shadow*` requires mock
 transport at compile time and only publishes below `SolarLimiterTest/`. Never
 upload mock or shadow images to the production inverter.
 
+In `planner_shadow*`, SIL's own startup does not erase NVS after an
+initialization error, and the startup factory-reset button is disabled. The
+shadow-only linker guard also prevents the Arduino Core's specific full-NVS
+erase on `NO_FREE_PAGES` or `NEW_VERSION_FOUND` before SIL starts. The first
+NVS initialization error is preserved and blocks normal startup. CM may still
+write default settings, so this is not a read-only NVS environment.
+
 ### ConfigurationsManager dependency
 
 Published builds consume ConfigurationsManager (CM) 4.12.0 from the PlatformIO
@@ -150,6 +182,37 @@ Optional defaults for WiFi/MQTT can be provided in `src/secret/secrets.h` (see
 `src/secret/secrets.example.h`). The web UI is Settings-only; Live views are
 compiled out (`CM_ENABLE_LIVE_UI=0`), runtime values are published via MQTT.
 
+Before deploying a production build, check the local `OTA_PASSWORD` definition.
+Production startup saves the compiled value when it differs from the stored
+one. It defaults to `SETTINGS_PASSWORD`, which is empty without local settings.
+Keep the private header and built firmware out of Git.
+
+### Plan settings
+
+The **Plan** page uses seconds for all eight settings. Apply changes the running
+controller. Save also stores the field for the next boot. Existing Limiter and
+MQTT settings retain their original category and storage keys.
+
+| Setting | Default | Range | Effect |
+| --- | ---: | --- | --- |
+| Plan Recalculation Interval | 900 | 60–3600 | Maximum time between eligible economic projections. A slot change or changed planning input can trigger an earlier rebuild. |
+| Plan Stale After | 1200 | 60–86400 | Marks the plan stale from its original generation time. |
+| Normal Plan Age Before Fallback | 7200 | 600–604800 | After this age the normal hold ends. An eligible local plan can still supply its remaining covered slots in automatic mode. |
+| Plan History Retention | 86400 | 3600–604800 | Bounds history from the original generation time, subject to the active outage retention period. |
+| Price Schedule Freshness | 180 | 60–3600 | Maximum age of a price schedule revision used for fresh planning. |
+| PV Forecast Maximum Age | 0 | 0 or 300–86400 | Limits forecast age from its generation time. Zero uses the source expiry and coverage. |
+| Plan Outage Retention | 300 | 300–86400 | Keeps the last valid plan available from the first input outage. It can exceed the execution age. |
+| Plan Publication Interval | 60 | 30–600 | Sets the interval for periodic plan publications. |
+
+The recalculation interval must be at most the stale age, the stale age at
+most the normal plan age, and the normal plan age at most the
+history age. Raise the upper limit first when increasing dependent settings.
+Lower the lower limit first when reducing them. Bulk Apply and Save process
+each field separately. A rejected field can leave earlier valid changes in
+effect. An unreadable or inconsistent stored combination selects the complete
+default profile in RAM at boot and logs a warning. `Planning/Config` publishes
+all eight active values in seconds and `planSettingsInvalidAtBoot`.
+
 ## Control behavior
 
 ### Relative planner
@@ -159,8 +222,9 @@ Normal and shadow builds use the relative-time-tier planner
 cheap / very expensive / additional expensive shares and applies a configurable
 minimum storage net advantage. Forecast prices are valued as
 `raw + abs(raw) * premium / 100`, with the premium selected by slot horizon
-(up to 12 h, up to 24 h, beyond). A nonpositive or missing current price stops
-output in this policy.
+(up to 12 h, up to 24 h, beyond). When the current price is missing, the
+controller uses the price in the covered quarter-hour. A nonpositive price
+or a missing schedule slot stops automatic output with the limiter enabled.
 
 | Setting | Default |
 | --- | --- |
@@ -187,8 +251,8 @@ and stops inverter output when discharge protection requires it; manual MOS
 control remains in SBT and the BMS keeps its own protection. The legacy `mosMan`
 setting is preserved without granting MOS ownership. Fresh actual MOS flags and
 genuine directional alarms govern physical battery capability. Actual discharge
-MOS OFF does not cap the calculated request; charge MOS OFF disables PV storage
-reservation.
+MOS OFF prevents autonomous battery draws. A known discharge denial prevents
+discharge intent. Charge MOS OFF disables PV storage reservation.
 
 The SBT receiver retains last-good values through transient source loss within
 `SBT Data Timeout (s)`; invalid entries normalize to 180. Values become
@@ -209,8 +273,8 @@ ON. After a restart it starts blocked until fresh SOC reaches Reserve ON.
 policy, when qualified sources permit discharge and the reserve latch allows it.
 The relative-time policy does not apply this override.
 
-Negative-price handling (`LimiterNegPrice` / `LimNegZero`) is mutually
-exclusive: force MIN or set output to 0 (default) while
+With the limiter enabled, negative-price handling (`LimiterNegPrice` /
+`LimNegZero`) is mutually exclusive: force MIN or set output to 0 (default) while
 `SolarLimiter/Input/NegativePrice` is true.
 
 ## MQTT
@@ -237,6 +301,13 @@ Topics are relative to the configured publish root (default `SolarLimiter`).
 Input topics are configurable under Settings > MQTT-Topics. The bounded MQTT TX
 queue settings (`txQueueBytes`, `txStallTimeoutMs`) are enforced to at least
 8192 bytes / 30000 ms at boot.
+
+After a UTC rollback of more than five seconds, SIL discards its active and
+partially received PV forecasts. Until its clock reaches the previous high-water
+mark, it rejects forecasts generated after its current UTC with `clock_recovery`,
+even when the sender's clock lead would normally be within the 120-second
+allowance. Unknown forecast slots are not credited as solar energy; fresh
+measured PV remains independent of the forecast.
 
 ## Home Assistant
 
