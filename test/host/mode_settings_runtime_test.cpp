@@ -49,5 +49,19 @@ int main() {
     assert(cm.displayedMode()=="pv_follow");
     ConfigManagerClass pvBootCm;ModeSettingsRuntime pvBoot;pvBoot.attachTo(pvBootCm);pvBoot.begin();
     assert(static_cast<unsigned>(pvBoot.confirmed().mode)==3);
+    assert(!pvBoot.queueMode(static_cast<OperatingMode>(5)));
+    assert(pvBoot.queueMode(OperatingMode::Auto2,1800000030));
+    assert(!pvBoot.loop(1800000030) && pvBootCm.displayedMode()=="pv_follow");
+    assert(pvBoot.queueMode(OperatingMode::Auto2,1800000030));
+    assert(pvBootCm.displayedMode()=="pv_follow");
+    assert(pvBoot.loop(1800000000) && pvBootCm.displayedMode()=="auto2");
+    ConfigManagerClass auto2Cm;ModeSettingsRuntime auto2;auto2.attachTo(auto2Cm);auto2.begin();
+    assert(auto2.confirmed().mode==OperatingMode::Auto2 && auto2Cm.displayedMode()=="auto2");
+    assert(auto2.confirmed().chargeThreshold==94.5f && auto2.confirmed().inverterSharePercent==20);
+    const unsigned auto2Writes=Preferences::writes;
+    assert(auto2Cm.edit(0,"\"auto2\"") && !auto2.loop(1800000000));
+    assert(Preferences::writes==auto2Writes);
+    assert(auto2Cm.edit(0,"\"automatic\"") && auto2.loop(1800000000));
+    assert(auto2.confirmed().mode==OperatingMode::Automatic && auto2Cm.displayedMode()=="automatic");
     std::puts("Deferred CM mode settings and persistence boundary tests passed");
 }

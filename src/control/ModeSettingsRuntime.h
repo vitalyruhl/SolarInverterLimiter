@@ -64,7 +64,7 @@ class ModeSettingsRuntime {
         }
         void confirm(const T &value) { Config<T>::set(value); this->modified=false; }
     };
-    DeferredSetting<String> mode_{*this,Field::Mode,ConfigOptions<String>{.key="opMode",.name="Operating Mode (automatic / household_follow / charge_priority / pv_follow)",.category="Limiter",.defaultValue=String("automatic"),.sortOrder=2,.card="Limiter",.cardPretty="Limiter",.cardOrder=0}};
+    DeferredSetting<String> mode_{*this,Field::Mode,ConfigOptions<String>{.key="opMode",.name="Operating Mode (automatic / auto2 / household_follow / charge_priority / pv_follow)",.category="Limiter",.defaultValue=String("automatic"),.sortOrder=2,.card="Limiter",.cardPretty="Limiter",.cardOrder=0}};
     DeferredSetting<float> threshold_{*this,Field::Threshold,ConfigOptions<float>{.key="opChargeSoc",.name="Charge Priority Threshold (%)",.category="Limiter",.defaultValue=ApplicationDefaults::chargeThreshold,.sortOrder=20,.card="Limiter",.cardPretty="Limiter",.cardOrder=0}};
     DeferredSetting<int> share_{*this,Field::Share,ConfigOptions<int>{.key="opPvShare",.name="Charge Priority Inverter Share (%)",.category="Limiter",.defaultValue=ApplicationDefaults::chargeInverterSharePct,.sortOrder=21,.card="Limiter",.cardPretty="Limiter",.cardOrder=0}};
     void confirmUi() {
@@ -104,7 +104,7 @@ public:
     const ModeSettings &confirmed() const {return transaction_.confirmed();}
     const char *storageReason() const {return storageReason_;}
     bool queueMode(OperatingMode mode,uint32_t expiresAt=0) {
-        if(mode>OperatingMode::PvFollow) return false;
+        if(!validOperatingMode(mode)) return false;
         portENTER_CRITICAL(&pendingMux_);
         pending_.mode=true;pending_.values.mode=mode;pending_.expiresAt=expiresAt;
         portEXIT_CRITICAL(&pendingMux_);return true;

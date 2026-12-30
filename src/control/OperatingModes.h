@@ -5,11 +5,17 @@
 #include <cstdint>
 #include <cstring>
 namespace control {
-enum class OperatingMode : uint8_t { Automatic=0, HouseholdFollow=1, ChargePriority=2, PvFollow=3 };
+// The version 1 profile stores these values directly. Append new modes only.
+enum class OperatingMode : uint8_t { Automatic=0, HouseholdFollow=1, ChargePriority=2, PvFollow=3, Auto2=4 };
+inline bool isAutomatic(OperatingMode mode) {
+    return mode == OperatingMode::Automatic || mode == OperatingMode::Auto2;
+}
+inline bool validOperatingMode(OperatingMode mode) { return mode <= OperatingMode::Auto2; }
 struct ModeSettings { OperatingMode mode = OperatingMode::Automatic; float chargeThreshold = 95; int inverterSharePercent = 0; };
 inline bool parseOperatingMode(const char *text, OperatingMode &mode) {
     if (!text) return false;
     if (!std::strcmp(text,"automatic")) mode=OperatingMode::Automatic;
+    else if (!std::strcmp(text,"auto2")) mode=OperatingMode::Auto2;
     else if (!std::strcmp(text,"household_follow")) mode=OperatingMode::HouseholdFollow;
     else if (!std::strcmp(text,"charge_priority")) mode=OperatingMode::ChargePriority;
     else if (!std::strcmp(text,"pv_follow")) mode=OperatingMode::PvFollow;
@@ -19,6 +25,7 @@ inline bool parseOperatingMode(const char *text, OperatingMode &mode) {
 inline const char *operatingModeName(OperatingMode mode) {
     switch (mode) {
         case OperatingMode::Automatic: return "automatic";
+        case OperatingMode::Auto2: return "auto2";
         case OperatingMode::HouseholdFollow: return "household_follow";
         case OperatingMode::ChargePriority: return "charge_priority";
         case OperatingMode::PvFollow: return "pv_follow";
@@ -26,7 +33,7 @@ inline const char *operatingModeName(OperatingMode mode) {
     return "invalid";
 }
 inline bool validModeSettings(const ModeSettings &s) {
-    return s.mode <= OperatingMode::PvFollow && std::isfinite(s.chargeThreshold) &&
+    return validOperatingMode(s.mode) && std::isfinite(s.chargeThreshold) &&
         s.chargeThreshold > 0 && s.chargeThreshold < 100 &&
         s.inverterSharePercent >= 0 && s.inverterSharePercent <= 100;
 }
@@ -71,9 +78,10 @@ public:
         if (in.maximumW <= 0) return stop("maximum_zero");
         if (in.genuineFault) return stop("source_alarm");
         if (in.chargerFault) return stop("charger_fault");
-        const bool automaticPv = cfg.mode == OperatingMode::Automatic && !bms &&
+        const bool automatic = isAutomatic(cfg.mode);
+        const bool automaticPv = automatic && !bms &&
             in.automaticPvOnly && in.chargerValid && std::isfinite(in.chargerW) && in.chargerW >= 0;
-        if (cfg.mode == OperatingMode::Automatic) {
+        if (automatic) {
             if (!bms && !in.automaticSourceGrace && !automaticPv) return stop("bms_unverified");
             if (!automaticPv || !in.automaticPvQualified) {
                 out.handled=false; out.effective="automatic"; out.reason="automatic"; return out;

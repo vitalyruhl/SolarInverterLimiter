@@ -1,11 +1,213 @@
 # Power dashboard (dashboard-power), view "Home".
-# Source: live Home Assistant export (2026-11-13). Keep in sync with the live system.
+# Source: live Home Assistant export (2026-12-30). Keep in sync with the live system.
 # Live location: .storage/lovelace.dashboard_power, views[0].
 # Install: dashboard edit mode -> three dots -> Raw configuration editor; paste as one item of `views:`.
 # Required custom cards (HACS): apexcharts-card.js, bubble-card.js, card-mod.js, ha-sankey-chart.js, landroid-card.js, lovelace-expander-card.js, mini-graph-card-bundle.js, mushroom.js, power-flow-card-plus.js, slider-button-card.js, sunsynk-power-flow-card.js, tabbed-card.js, timer-bar-card.js
 
 title: Home
 cards:
+- type: vertical-stack
+  cards:
+    - type: markdown
+      content: |-
+        {% set s = 'sensor.sil_auto2_status' %}
+        {% macro f(x, places=1) -%}{{ (('%.' ~ places ~ 'f')|format(x|float))|replace('.',',') if is_number(x) else '–' }}{%- endmacro %}
+        {% set t = state_attr(s,'updated') %}
+        {% set r = state_attr(s,'reason') %}
+        ## Auto · Auto2
+        {% if is_state(s,'live') %}
+        **Auto2 am ESP** · {{ t|timestamp_custom('%H:%M') if t else '–' }} · {{ 'Daten fehlen' if not t or as_timestamp(now()) - t > 180 else 'Plan aktiv' if state_attr('sensor.sil_comparison_production_state','economic') and state_attr('sensor.sil_comparison_production_state','economic').get('applied') else 'Plan nicht angewendet' }}
+
+        | 🟠 Auto2 | Jetzt |
+        |:--|--:|
+        | Laden laut Plan | {{ f(state_attr(s,'sim_charge'),0) }} W |
+        | Entladen laut Plan | {{ f(state_attr(s,'sim_discharge'),0) }} W |
+        | Akku real | {{ f(state_attr(s,'actual_soc')) }} % |
+
+        {{ {'auto2_charge':'Speichern','auto2_release':'Entladen','auto2_hold':'Energie halten','auto2_direct':'PV direkt nutzen','auto2_price_stop':'Preisgrenze','retained_bms':'Plan ohne neue Batteriedaten','retained_plan':'Letzter gültiger Plan'}.get(state_attr(s,'auto_reason'),'Warte auf Freigabe') }} · Vergleich pausiert
+
+        {% else %}
+        **Auto2 simuliert** · {{ t|timestamp_custom('%H:%M') if t else 'Start' }} · {{ 'Daten fehlen' if t and as_timestamp(now()) - t > 180 else {'ready':'aktiv','blocked':'gesperrt','held':'Plan gehalten','error':'Fehler'}.get(states(s),'wartet') }}
+
+        | Jetzt | 🔵 Auto | 🟠 Auto2 |
+        |:--|--:|--:|
+        | Laden | {{ f(state_attr(s,'auto_charge'),0) }} W | {{ f(state_attr(s,'sim_charge'),0) }} W |
+        | Entladen | {{ f(state_attr(s,'auto_discharge'),0) }} W | {{ f(state_attr(s,'sim_discharge'),0) }} W |
+        | Akku im Modell | {{ f(state_attr(s,'replay_soc')) }} % | {{ f(state_attr(s,'sim_soc')) }} % |
+
+        Akku real **{{ f(state_attr(s,'actual_soc')) }} %** · {{ 'gemeinsame Messung' if state_attr(s,'paired') and t and as_timestamp(now()) - t <= 180 else 'Vergleich pausiert' }}
+
+        **Auto2** · {{ {'shift':'Laden für teurere Stunden','surplus':'Überschuss speichern','hold':'Energie halten','discharge':'Entladen lohnt sich','reserve':'Reserve halten','direct':'PV direkt nutzen','price_stop':'Preisgrenze erreicht','blocked':'Freigabe fehlt'}.get(r,'Warte auf Daten') }}
+
+        {% endif %}
+        Ladewert {{ f(state_attr(s,'value_ct')) }} ct/kWh · {{ f(state_attr(s,'free_wh'),0) }} Wh gratis · {{ f(state_attr(s,'unstamped_wh'),0) }} Wh ohne Preis
+
+        **Ziel {{ f(state_attr(s,'target'),0) }} %** · Mindestvorteil **{{ f(state_attr(s,'margin')) }} ct/kWh**
+
+        Diese Werte gelten auch für Auto2 am ESP.
+    - type: horizontal-stack
+      cards:
+        - type: button
+          name: Ziel −5 %
+          show_icon: false
+          tap_action:
+            action: perform-action
+            perform_action: pyscript.sil_auto2_adjust
+            data:
+              key: target
+              step: -5
+        - type: button
+          name: Ziel +5 %
+          show_icon: false
+          tap_action:
+            action: perform-action
+            perform_action: pyscript.sil_auto2_adjust
+            data:
+              key: target
+              step: 5
+        - type: button
+          name: −1 ct
+          show_icon: false
+          tap_action:
+            action: perform-action
+            perform_action: pyscript.sil_auto2_adjust
+            data:
+              key: margin
+              step: -1
+        - type: button
+          name: +1 ct
+          show_icon: false
+          tap_action:
+            action: perform-action
+            perform_action: pyscript.sil_auto2_adjust
+            data:
+              key: margin
+              step: 1
+    - type: 'custom:apexcharts-card'
+      graph_span: 36h
+      update_interval: 1min
+      span:
+        start: minute
+      header:
+        show: true
+        show_states: false
+        title: 36 h · Entladen (+) / Laden (−)
+      apex_config:
+        chart:
+          height: 224
+          animations:
+            enabled: false
+        responsive:
+          - breakpoint: 768
+            options:
+              yaxis:
+                - show: false
+      series:
+        - entity: sensor.sil_auto2_plan
+          name: Auto
+          type: line
+          curve: stepline
+          extend_to: false
+          stroke_width: 2
+          unit: W
+          color: '#2489CF'
+          show:
+            legend_value: false
+          data_generator: |-
+            const a = entity.attributes;
+            const d = a.auto_discharge, c = a.auto_charge;
+            const now = Date.now(), until = (a.t + a.n * a.d) * 1000;
+            if (!(now < until) || a.n !== 144 || a.d !== 900 || !Array.isArray(d) || !Array.isArray(c) || d.length !== a.n || c.length !== a.n) return [];
+            const points = [];
+            for (let i = 0; i < a.n; i++) {
+              const t = (a.t + i * a.d) * 1000;
+              if (t + a.d * 1000 <= now) continue;
+              const w = d[i] > 0 ? d[i] : c[i] == null || d[i] == null ? null : -c[i];
+              points.push([Math.max(t, now), w]);
+            }
+            if (points.length) points.push([until, points[points.length - 1][1]]);
+            return points;
+        - entity: sensor.sil_auto2_plan
+          name: Auto2
+          type: line
+          curve: stepline
+          extend_to: false
+          stroke_width: 2
+          unit: W
+          color: '#DE8623'
+          show:
+            legend_value: false
+          data_generator: |-
+            const a = entity.attributes;
+            const d = a.discharge, c = a.charge;
+            const now = Date.now(), until = (a.t + a.n * a.d) * 1000;
+            if (!(now < until) || a.n !== 144 || a.d !== 900 || !Array.isArray(d) || !Array.isArray(c) || d.length !== a.n || c.length !== a.n) return [];
+            const points = [];
+            for (let i = 0; i < a.n; i++) {
+              const t = (a.t + i * a.d) * 1000;
+              if (t + a.d * 1000 <= now) continue;
+              const w = d[i] > 0 ? d[i] : c[i] == null || d[i] == null ? null : -c[i];
+              points.push([Math.max(t, now), w]);
+            }
+            if (points.length) points.push([until, points[points.length - 1][1]]);
+            return points;
+    - type: markdown
+      content: |-
+        {% set s = 'sensor.sil_auto2_comparison' %}
+        {% macro f(x, places=1) -%}{{ (('%.' ~ places ~ 'f')|format(x|float))|replace('.',',') if is_number(x) else '–' }}{%- endmacro %}
+        {% set w = state_attr(s,'trial') or {} %}
+        ### Netzbezug im Modell · €
+        {% if w.get('quarters',0) %}
+        | Zeitraum | Auto | Auto2 | Vorteil¹ |
+        |:--|--:|--:|--:|
+        {% for k,label in [('day','Heute'),('week','7 Tage'),('trial','42 Tage')] -%}
+        {% set v = state_attr(s,k) or {} -%}
+        | {{ label }} | {{ f(v.get('a_eur'),2) }} | {{ f(v.get('b_eur'),2) }} | **{{ f(v.get('value'),2) }}** |
+        {% endfor %}
+        ¹ Mit Restwert des Akkus. Positiv spricht für Auto2.
+
+        {{ w.get('quarters') }} gemeinsame {{ 'Viertelstunde' if w.get('quarters') == 1 else 'Viertelstunden' }} · real {{ f(w.get('meter_eur'),2) }} € · Differenz ohne Restwert {{ f(w.get('delta'),2) }} €
+
+        | Modell · bis 42 Tage | Auto | Auto2 |
+        |:--|--:|--:|
+        | Entladen (kWh) | {{ f(w.get('a_wh',0)/1000,2) }} | {{ f(w.get('b_wh',0)/1000,2) }} |
+        | davon 20–6 Uhr | {{ f(w.get('a_night',0)/1000,2) }} | {{ f(w.get('b_night',0)/1000,2) }} |
+        | Gratis geladen² | {{ f(w.get('a_free',0)/1000,2) }} | {{ f(w.get('b_free',0)/1000,2) }} |
+
+        ² Nutzbare kWh aus Überschuss. Bei vollem Akku ist zusätzliche PV nicht sicher messbar.
+
+        Restwert {{ f(w.get('residual'),2) }} € · Vorteil bei 5 ct/kWh Verschleiß {{ f(w.get('value',0) - (w.get('b_wh',0) - w.get('a_wh',0)) * 0.00005,2) }} €
+        {% else %}
+        Noch keine vollständige gemeinsame Viertelstunde.
+        {% endif %}
+
+        {% set z = 'sensor.sil_auto2_status' %}
+        {% set start = state_attr(z,'started') %}
+        {% if start %}
+        Seit {{ start|timestamp_custom('%d.%m. %H:%M') }} · {{ f((state_attr(z,'gap_seconds')|float(0))/60,0) }} min Datenlücke · {{ state_attr(z,'skipped') }} unvollständige {{ 'Viertelstunde' if state_attr(z,'skipped') == 1 else 'Viertelstunden' }}
+        {% endif %}
+    - type: markdown
+      content: |-
+        {% set s = 'sensor.sil_auto2_status' %}
+        {% macro f(x, places=1) -%}{{ (('%.' ~ places ~ 'f')|format(x|float))|replace('.',',') if is_number(x) else '–' }}{%- endmacro %}
+        {% set bands = state_attr(s,'bands') or [] %}
+        {% set last = state_attr(s,'latest') or {} %}
+        ### Preisfehler · ct/kWh
+        {% if bands %}
+        | Vorlauf | Roh | Alt | Test | Korrektur |
+        |:--|--:|--:|--:|--:|
+        {% for b in bands -%}
+        | {{ ['0–12 h','12–24 h','24–36 h'][loop.index0] }} | {{ f(b.get('mae'),2) }} | {{ f(b.get('old_mae'),2) }} | **{{ f(b.get('model_mae'),2) }}** | {{ f(b.get('offset'),2) }} |
+        {% endfor %}
+        Mittlerer absoluter Fehler · kleiner ist besser. Alt mit Aufschlag, Test mit lernender Korrektur. Auto2 nutzt die letzte Spalte nur für offene Preise.
+        {% endif %}
+        {% if last.get('n') %}
+        **Kurz vor Bestätigung** · {{ last.get('n') }} Viertelstunden
+
+        {{ last.get('up') }} teurer · {{ last.get('down') }} günstiger · im Mittel {{ f(last.get('bias'),2) }} ct/kWh gegenüber der letzten Prognose innerhalb einer Stunde vor Bestätigung.
+        {% else %}
+        Noch keine bestätigten Vergleichspreise.
+        {% endif %}
 - type: custom:apexcharts-card
   graph_span: 3h
   header:

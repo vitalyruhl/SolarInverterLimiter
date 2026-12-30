@@ -186,6 +186,60 @@ int main() {
     };
     std::printf("[MOCKED!] Three-hour autonomy, profile=%s\n", kRs485MockTransport ? "planner_shadow" : "production_encoder");
     run("BMS unavailable", [] { interruption({.battery=false}); });
+    run("Auto2 live selection, inputs, three-hour loss and return", [] {
+        establish();
+        const auto old = dischargeBudget.snapshot.generatedAt;
+        auto mode = operatingModes.confirmed();
+        mode.mode = control::OperatingMode::Auto2;
+        operatingModes.initialize(mode);
+        for (unsigned s = 11; s <= 16; ++s) tick(s, {});
+        check(futurePrices.auto2Active() && futurePlan.valid && currentDecision.economicPlanApplied &&
+              !std::strncmp(futurePlan.reason, "auto2_", 6), "Auto2 did not own the active controller");
+        check(dischargeBudget.snapshot.generatedAt > old && chargePlan.snapshot.generatedAt ==
+              dischargeBudget.snapshot.generatedAt, "Auto2 reused classic plans");
+        JsonDocument hints;
+        hints["v"] = 1; hints["r"] = outageUtc; hints["target"] = 75; hints["margin"] = 4;
+        auto bias = hints["b"].to<JsonArray>();
+        bias.add(-30000); bias.add(22000); bias.add(0);
+        auto loads = hints["load"].to<JsonArray>();
+        for (int i = 0; i < 96; ++i) loads.add(i == 0 ? 720 : 12000);
+        const auto deliver = [&]() {
+            std::string bytes;
+            serializeJson(hints, bytes);
+            return futurePrices.receiveAuto2(reinterpret_cast<const uint8_t*>(bytes.data()),
+                                             unsigned(bytes.size()), outageUtc);
+        };
+        check(deliver(), "full Auto2 packet rejected");
+        const auto &received = futurePrices.auto2Inputs();
+        check(received.target() == 75 && received.margin() == 4 && received.load(startUtc) == 720 &&
+              received.load(startUtc+86400) == 720 && received.load(startUtc+900) == 12000,
+              "settings or load alignment lost");
+        check(std::fabs(received.tariff(250000, 1, startUtc, startUtc+900) - .23f) < 1e-5f &&
+              std::fabs(received.tariff(250000, 2, startUtc, startUtc+900) - .20f) < 1e-5f,
+              "forecast correction leaked into settled prices");
+        tick(17, {});
+        const auto builds = futurePrices.planningBuilds();
+        hints["r"] = outageUtc;
+        check(deliver(), "valid heartbeat rejected");
+        tick(18, {});
+        check(builds == futurePrices.planningBuilds(), "heartbeat caused full rebuild");
+        loads[95] = 12001; hints["target"] = 60;
+        check(!deliver() && received.target() == 75, "partial invalid optional input accepted");
+        const auto original = dischargeBudget.snapshot;
+        check(original.valid && original.count == 144 && chargePlan.snapshot.valid, "missing Auto2 cohort");
+        for (unsigned s = 19; s <= 10820; ++s) {
+            const int watts = tick(s, {.battery=false, .victron=false, .schedules=false});
+            check(futurePlan.retained && dischargeBudget.snapshot.generatedAt == original.generatedAt &&
+                  watts <= original.watts[s / 900], "Auto2 failed held execution");
+        }
+        for (unsigned s = 10821; s <= 10870; ++s) tick(s, {});
+        check(futurePlan.valid && !futurePlan.retained && futurePrices.auto2Active(), "Auto2 failed recovery");
+        mode.mode = control::OperatingMode::Automatic;
+        operatingModes.initialize(mode);
+        tick(10871, {});
+        check(!futurePrices.auto2Active() && futurePlan.valid && !std::strncmp(futurePlan.reason,"relative_",9),
+              "failure returning to Auto");
+    });
     run("Victron unavailable", [] { interruption({.victron=false}); });
     run("both unavailable", [] { interruption({.battery=false, .victron=false}); });
     run("expired price feed", [] { interruption({.schedules=false}); });

@@ -126,7 +126,7 @@ static constexpr uint32_t kI2cHz = 400000;
 #endif
 
 #ifndef VERSION
-#define VERSION "5.12.0"
+#define VERSION "5.13.0"
 #endif
 
 static sil::RuntimeDiagnostics runtimeDiagnostics;
@@ -469,6 +469,10 @@ static String topicPublishChargePlan;
 static String topicModeState, topicModeCommand, topicModeStatus;
 static String modeConfiguredRoot;
 static bool modeSubscribed = false, modePublishDirty = true;
+#if SIL_RELATIVE_TIME_POLICY
+static String topicAuto2Inputs;
+static bool auto2Subscribed = false;
+#endif
 #if FEATURE_BME280_ENABLED
 static String topicPublishTempC;
 static String topicPublishHumidityPct;
@@ -821,8 +825,7 @@ void loop()
         resetPidController();
         currentControl.resetTransient();
         modePolicy.resetTransient();
-        // A mode-only override does not invalidate the economic plan. Changes
-        // to economic settings are detected by the planning context on the next tick.
+        // The next control tick changes the planner only on entry to or exit from Auto2.
         modePublishDirty = true;
         rs485TickDue = true;
     }
@@ -1326,6 +1329,12 @@ static void setupMqtt()
             control::ModeCommand command;
             if (control::parseModeCommand(reinterpret_cast<const char *>(payload), length, uint32_t(time(nullptr)), command))
                 operatingModes.queueMode(command.mode, command.expiresAt);
+#if SIL_RELATIVE_TIME_POLICY
+        } else if (topic && !topicAuto2Inputs.isEmpty() && topicAuto2Inputs == topic) {
+            if (modeConfiguredRoot == mqttSettings.publishTopicBase.get() &&
+                futurePrices.receiveAuto2(payload, length, uint32_t(time(nullptr))) && futurePrices.auto2Active())
+                rs485TickDue = true;
+#endif
         } else if (topic && priceScheduleTopic == topic) {
             const char *result = futurePrices.receive(payload, length, uint32_t(time(nullptr)), millis(),
                 control::kPriceInputVersion==2, planSettings.snapshot().priceScheduleFreshnessS);
@@ -1344,6 +1353,9 @@ static void setupMqtt()
     mqtt.onDisconnected([]() {
         // Preserve original meter timestamps; their unchanged 20 s expiry still protects output.
         priceScheduleSubscribed = false; pvScheduleSubscribed = false;
+#if SIL_RELATIVE_TIME_POLICY
+        auto2Subscribed = false;
+#endif
         modeSubscribed = false; modePublishDirty = true; operatingModes.discardPendingMode();
     });
 
@@ -1959,6 +1971,11 @@ static void updateMqttTopics()
     modeSubscribed = false; modePublishDirty = true;
     operatingModes.discardPendingMode();
     mqttBaseTopic = base;
+#if SIL_RELATIVE_TIME_POLICY
+    if (auto2Subscribed && !topicAuto2Inputs.isEmpty()) mqtt.unsubscribe(topicAuto2Inputs.c_str());
+    auto2Subscribed = false;
+    topicAuto2Inputs = mqttBaseTopic + "/Input/Auto2";
+#endif
     topicModeState = mqttBaseTopic + "/Control/Mode";
     topicModeCommand = topicModeState + "/set";
     topicModeStatus = mqttBaseTopic + "/Control/ModeStatus";
@@ -1999,6 +2016,17 @@ static String addRelativeDiagnostics(const char* base,bool tierState) {
     if(result.endsWith("}"))result.remove(result.length()-1);
     char fields[1100];
     const bool ready=tierState&&futurePlan.valid&&preparedSettings.relativeTimePolicy;
+    if (futurePrices.auto2Active()) {
+        const auto &hints = futurePrices.auto2Inputs();
+        snprintf(fields,sizeof(fields),
+            ",\"allocationPolicy\":\"auto2_v1\",\"priceBasis\":\"retail_adaptive\",\"legacyPriceControlsActive\":false,"
+            "\"auto2Target\":%u,\"auto2MarginCt\":%u,\"auto2Received\":%lu,\"auto2Bias\":[%ld,%ld,%ld],"
+            "\"storageMinimumNetAdvantageEurKwh\":%.2f,\"chargeEfficiencyPct\":90,\"dischargeEfficiencyPct\":90}",
+            hints.target(), hints.margin(), static_cast<unsigned long>(hints.revision()),
+            long(hints.bias(0)), long(hints.bias(1)), long(hints.bias(2)), hints.margin() * .01);
+        result+=fields;
+        return result;
+    }
     snprintf(fields,sizeof(fields),
         ",\"allocationPolicy\":\"relative_time_tiers_v1\",\"priceBasis\":\"schedule_origin_assessed\",\"legacyPriceControlsActive\":false,"
         "\"cheapTimePct\":%s,\"veryExpensiveTimePct\":%s,\"additionalExpensiveTimePct\":%s,"
@@ -2181,7 +2209,7 @@ static String buildPlanningStatePayload()
     else snprintf(autoLimit, sizeof(autoLimit), "null");
     const auto configuredMode = operatingModes.confirmed().mode;
     const char *configuredName = control::operatingModeName(configuredMode);
-    const char *manualOverride = configuredMode == control::OperatingMode::Automatic ? "false" : "true";
+    const char *manualOverride = control::isAutomatic(configuredMode) ? "false" : "true";
     const bool plansAvailable = dischargeBudget.planAvailable() && chargePlan.planAvailable();
     const bool plansRetained = dischargeBudget.retained() || chargePlan.retained();
     const unsigned long dischargeG = dischargeBudget.planAvailable() ? dischargeBudget.snapshot.generatedAt : 0;
@@ -2192,7 +2220,7 @@ static String buildPlanningStatePayload()
         snprintf(planG, sizeof(planG), "%lu", static_cast<unsigned long>(futurePrices.economicGeneratedAt()));
         snprintf(planAge, sizeof(planAge), "%lu", static_cast<unsigned long>(futurePrices.economicAgeS()));
     }
-    const bool applied = currentDecisionAvailable && configuredMode == control::OperatingMode::Automatic &&
+    const bool applied = currentDecisionAvailable && control::isAutomatic(configuredMode) &&
         futurePrices.economicValid() && currentDecision.economicPlanApplied;
     snprintf(economic, sizeof(economic),
         "{\"available\":%s,\"valid\":%s,\"retained\":%s,\"stale\":%s,\"g\":%s,\"ageS\":%s,\"applied\":%s}",
@@ -2274,6 +2302,10 @@ static void publishMqttNow()
     if (static_cast<int32_t>(nowMs - nextModeAttemptMs) >= 0) {
         nextModeAttemptMs = nowMs + 5000UL;
         if (!modeSubscribed) modeSubscribed = mqtt.subscribe(topicModeCommand.c_str(), 1);
+#if SIL_RELATIVE_TIME_POLICY
+        if (!auto2Subscribed && !topicAuto2Inputs.isEmpty())
+            auto2Subscribed = mqtt.subscribe(topicAuto2Inputs.c_str(), 0);
+#endif
         {
             char status[256];
             static char publishedModeStatus[256] = "";
@@ -2570,7 +2602,7 @@ static void issueInverterCommand(int watts, int maximumW, int outputOffsetW, int
     }
     watts = max(watts, minimumW);
 #if SIL_RELATIVE_TIME_POLICY
-    if(preparedSettings.relativeTimePolicy&&operatingModes.confirmed().mode==control::OperatingMode::Automatic)
+    if(preparedSettings.relativeTimePolicy&&control::isAutomatic(operatingModes.confirmed().mode))
         watts=std::min(watts,std::max(0,currentDecision.ceilingW));
 #endif
     inverterSetValue = watts;
@@ -2709,6 +2741,18 @@ static void processRS485Tick()
     captureContext.negativeMin = limiterSettings.forceMinOnNegativePrice.get();
     captureContext.negativeZero = limiterSettings.setZeroOnNegativePrice.get();
     captureContext.pvValid = pvForecast.current(utc, lifecycle.pvForecastMaxAgeS);
+#if SIL_RELATIVE_TIME_POLICY
+    if (futurePrices.selectAuto2(operatingModes.confirmed().mode == control::OperatingMode::Auto2,
+            inputs.metersValid ? inputs.householdW : -1.0f, offset,
+            currentDecision.reserveKnown && currentDecision.reserveAllowed)) {
+        // Never relabel the other planner's retained generation on a deliberate switch.
+        planCaptureContextKnown = false;
+        dischargeBudget.snapshot.finish(false, "planner_changed");
+        chargePlan.snapshot.finish(false, "planner_changed");
+        dischargeBudget.topicChanged();
+        chargePlan.topicChanged();
+    }
+#endif
     if (!planCaptureContextKnown || !planCaptureContext.same(captureContext))
     {
         if (!planCaptureContextKnown || !planCaptureContext.sameHard(captureContext))
@@ -2792,7 +2836,7 @@ static void processRS485Tick()
         if (!modeDecision.automaticPvFallback) currentControl.resetTransient();
     }
     // An expired V2 feed permits only a separately qualified retained automatic slot.
-    const bool automatic = operatingModes.confirmed().mode == control::OperatingMode::Automatic;
+    const bool automatic = control::isAutomatic(operatingModes.confirmed().mode);
     if (control::priceInputRequiredForMode(automatic) && !futurePrices.priceFresh(utc, lifecycle.priceScheduleFreshnessS)
         && !(automatic && futurePlan.retained)) {
         currentControl.resetTransient();currentDecision=control::CurrentDecision{};
